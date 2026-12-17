@@ -1,0 +1,28 @@
+﻿import mongoose, { Schema } from 'mongoose';
+
+const adminSchema = new Schema(
+  {
+    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+    password_hash: { type: String, required: true },
+    first_name: { type: String, required: true, trim: true },
+    last_name: { type: String, required: true, trim: true },
+    phone: { type: String, default: null },
+    avatar_url: { type: String, default: null },
+    account_status: { type: String, enum: ['active', 'suspended'], default: 'active' },
+  },
+  {
+    timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' },
+    toJSON: {
+      virtuals: true,
+      transform: (_doc, ret: any) => {
+        ret.id = String(ret._id);
+        delete ret._id;
+        delete ret.__v;
+        delete ret.password_hash;
+        return ret;
+      },
+    },
+  }
+);
+
+export const Admin = mongoose.model('Admin', adminSchema);
