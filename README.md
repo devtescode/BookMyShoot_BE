@@ -1,4 +1,4 @@
-# BookMyShoot Backend (Node + TypeScript + MongoDB)
+﻿# BookMyShoot Backend (Node + TypeScript + MongoDB)
 
 Express API using Mongoose. It serves the BookMyShoot frontend at `http://localhost:5000/api`.
 
@@ -18,15 +18,17 @@ Express API using Mongoose. It serves the BookMyShoot frontend at `http://localh
    npm run dev
    ```
 
-## Seed an admin user
+## Admin access
 
-Register normally creates customers. To get an admin account for the admin pages:
+Admin users are managed in the database. Use your real admin credentials to sign in.
+
+If you need to create/update an admin manually, you can run:
 
 ```bash
 npm run seed:admin
 ```
 
-By default this creates/updates `admin@bookmyshoot.com` with password `Admin12345`. Override via `.env` (`ADMIN_EMAIL`, `ADMIN_PASSWORD`, etc.).
+Set `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `ADMIN_FIRST_NAME`, and `ADMIN_LAST_NAME` in `.env` before running it.
 
 ## Notes
 

@@ -6,10 +6,14 @@ import { Admin } from '../models/Admin';
 async function seedAdmin() {
   await connectDb();
 
-  const email = (process.env.ADMIN_EMAIL || 'admin@bookmyshoot.com').toLowerCase();
-  const password = process.env.ADMIN_PASSWORD || 'Admin12345';
-  const firstName = process.env.ADMIN_FIRST_NAME || 'Admin';
-  const lastName = process.env.ADMIN_LAST_NAME || 'User';
+  const email = process.env.ADMIN_EMAIL?.toLowerCase().trim();
+  const password = process.env.ADMIN_PASSWORD;
+  const firstName = process.env.ADMIN_FIRST_NAME?.trim() || 'Admin';
+  const lastName = process.env.ADMIN_LAST_NAME?.trim() || 'User';
+
+  if (!email || !password) {
+    throw new Error('Set ADMIN_EMAIL and ADMIN_PASSWORD in .env before running seed:admin');
+  }
 
   const existingCount = await Admin.countDocuments();
   let admin = await Admin.findOne({ email });

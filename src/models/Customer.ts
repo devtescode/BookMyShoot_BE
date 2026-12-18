@@ -8,6 +8,7 @@ const customerSchema = new Schema(
     last_name: { type: String, required: true, trim: true },
     phone: { type: String, default: null },
     avatar_url: { type: String, default: null },
+    avatar_public_id: { type: String, default: null },
     account_status: { type: String, enum: ['active', 'suspended'], default: 'active' },
   },
   {

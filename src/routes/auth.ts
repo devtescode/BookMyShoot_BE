@@ -1,13 +1,32 @@
-import { Router } from 'express';
+﻿import { Router } from 'express';
 import bcrypt from 'bcryptjs';
+import multer from 'multer';
 import { Customer } from '../models/Customer';
 import { asyncHandler } from '../utils/asyncHandler';
 import { requireAuth, signToken } from '../middleware/auth';
+import { uploadImageBuffer, deleteCloudinaryImage, extractCloudinaryPublicId } from '../utils/cloudinary';
 
 const router = Router();
 
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (!file.mimetype.startsWith('image/')) {
+      return cb(new Error('Only image uploads are allowed'));
+    }
+    cb(null, true);
+  },
+});
+
 function toAuthUser(c: any) {
   return { id: String(c._id), email: c.email, role: 'customer' as const };
+}
+
+function sanitizeText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed || null;
 }
 
 router.post(
@@ -102,15 +121,116 @@ router.post(
 router.patch(
   '/profile',
   requireAuth,
+  upload.single('avatar'),
   asyncHandler(async (req, res) => {
-    const allowed = ['first_name', 'last_name', 'phone', 'avatar_url'] as const;
-    const patch: Record<string, unknown> = {};
-    for (const key of allowed) {
-      if (req.body?.[key] !== undefined) patch[key] = req.body[key];
-    }
-    const customer = await Customer.findByIdAndUpdate(req.user!.id, patch, { new: true });
+    const customer = await Customer.findById(req.user!.id);
     if (!customer) return res.status(404).json({ message: 'User not found' });
-    return res.json(customer.toJSON());
+
+    const body = req.body ?? {};
+    const patch: Record<string, unknown> = {};
+
+    if (body.first_name !== undefined) patch.first_name = String(body.first_name).trim();
+    if (body.last_name !== undefined) patch.last_name = String(body.last_name).trim();
+    if (body.phone !== undefined) {
+      const phone = sanitizeText(body.phone);
+      patch.phone = phone;
+    }
+
+    // Explicit avatar removal (JSON or form field).
+    const removeAvatar = body.remove_avatar === true || body.remove_avatar === 'true';
+    const avatarUrlProvided = Object.prototype.hasOwnProperty.call(body, 'avatar_url');
+    const avatarUrlValue = avatarUrlProvided ? sanitizeText(body.avatar_url) : undefined;
+
+    const file = req.file;
+    let newPublicId: string | null = null;
+    let oldPublicIdToDelete: string | null = null;
+
+    if (file) {
+      const uploaded = await uploadImageBuffer(file.buffer, {
+        folder: 'bookmyshoot/avatars',
+        filename: file.originalname,
+      });
+      newPublicId = uploaded.publicId;
+      patch.avatar_url = uploaded.url;
+      patch.avatar_public_id = uploaded.publicId;
+      oldPublicIdToDelete = (customer as any).avatar_public_id || extractCloudinaryPublicId(customer.avatar_url);
+    } else if (removeAvatar || (avatarUrlProvided && avatarUrlValue === null)) {
+      // Only clear if there is something to clear.
+      oldPublicIdToDelete = (customer as any).avatar_public_id || extractCloudinaryPublicId(customer.avatar_url);
+      patch.avatar_url = null;
+      patch.avatar_public_id = null;
+    } else if (avatarUrlProvided && avatarUrlValue) {
+      // Backward-compatible manual URL update. Do NOT delete old Cloudinary asset automatically
+      // because the URL may not be a Cloudinary asset we own; only clear public_id reference.
+      patch.avatar_url = avatarUrlValue;
+      patch.avatar_public_id = null;
+    }
+
+    const updated = await Customer.findByIdAndUpdate(req.user!.id, patch, { new: true, runValidators: true });
+    if (!updated) return res.status(404).json({ message: 'User not found' });
+
+    // Delete previous Cloudinary avatar only after the profile update succeeds.
+    if (oldPublicIdToDelete && oldPublicIdToDelete !== newPublicId) {
+      await deleteCloudinaryImage(oldPublicIdToDelete);
+    }
+
+    return res.json(updated.toJSON());
+  })
+);
+
+router.post(
+  '/profile/avatar',
+  requireAuth,
+  upload.single('image'),
+  asyncHandler(async (req, res) => {
+    if (!req.file) return res.status(400).json({ message: 'Profile image is required' });
+
+    const customer = await Customer.findById(req.user!.id);
+    if (!customer) return res.status(404).json({ message: 'User not found' });
+
+    const oldPublicId = (customer as any).avatar_public_id || extractCloudinaryPublicId(customer.avatar_url);
+    const uploaded = await uploadImageBuffer(req.file.buffer, {
+      folder: 'bookmyshoot/avatars',
+      filename: req.file.originalname,
+    });
+
+    const updated = await Customer.findByIdAndUpdate(
+      req.user!.id,
+      { $set: { avatar_url: uploaded.url, avatar_public_id: uploaded.publicId } },
+      { new: true, runValidators: true }
+    );
+    if (!updated) return res.status(404).json({ message: 'User not found' });
+
+    // Delete previous Cloudinary avatar only after the new avatar is saved successfully.
+    if (oldPublicId && oldPublicId !== uploaded.publicId) {
+      await deleteCloudinaryImage(oldPublicId);
+    }
+
+    return res.json(updated.toJSON());
+  })
+);
+
+router.delete(
+  '/profile/avatar',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const customer = await Customer.findById(req.user!.id);
+    if (!customer) return res.status(404).json({ message: 'User not found' });
+
+    const oldPublicId = (customer as any).avatar_public_id || extractCloudinaryPublicId(customer.avatar_url);
+
+    const updated = await Customer.findByIdAndUpdate(
+      req.user!.id,
+      { $set: { avatar_url: null, avatar_public_id: null } },
+      { new: true, runValidators: true }
+    );
+    if (!updated) return res.status(404).json({ message: 'User not found' });
+
+    if (oldPublicId) {
+      await deleteCloudinaryImage(oldPublicId);
+    }
+
+    return res.json(updated.toJSON());
   })
 );
 

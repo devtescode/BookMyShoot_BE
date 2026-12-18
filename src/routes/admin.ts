@@ -1,7 +1,8 @@
-import { Router } from 'express';
+﻿import { Router } from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import { Types } from 'mongoose';
 import { requireAuth, requireAdmin } from '../middleware/auth';
 import { asyncHandler } from '../utils/asyncHandler';
 import { Booking } from '../models/Booking';
@@ -12,6 +13,7 @@ import { Category } from '../models/Category';
 import { Package } from '../models/Package';
 import { BusinessSettings } from '../models/BusinessSettings';
 import { Notification } from '../models/Notification';
+import { Announcement } from '../models/Announcement';
 import { GalleryImage } from '../models/GalleryImage';
 import { SpecialRequest } from '../models/SpecialRequest';
 import { uploadImageBuffer, deleteCloudinaryImage, extractCloudinaryPublicId } from '../utils/cloudinary';
@@ -214,15 +216,109 @@ router.patch('/settings', asyncHandler(async (req, res) => {
   res.json(item);
 }));
 
-// Notifications broadcast
+// Notifications
+const NOTIFICATION_TYPES = ['info', 'success', 'warning', 'error'] as const;
+type NotificationType = typeof NOTIFICATION_TYPES[number];
+
+type AnnouncementInput = { title: string; body: string; type: NotificationType };
+type ResolveResult = { ids: string[]; audience: 'all' | 'selected'; error?: string };
+
+function readAnnouncementInput(body: any): AnnouncementInput | { error: string } {
+  const title = typeof body?.title === 'string' ? body.title.trim() : '';
+  const message = typeof body?.body === 'string' ? body.body.trim() : '';
+  if (!title) return { error: 'Title is required' };
+  if (!message) return { error: 'Message is required' };
+  const type: NotificationType = NOTIFICATION_TYPES.includes(body?.type) ? body.type : 'info';
+  return { title, body: message, type };
+}
+
+async function resolveRecipients(body: any): Promise<ResolveResult> {
+  if (body?.all) {
+    const customers = await Customer.find({}, { _id: 1 });
+    return { ids: customers.map((c) => String(c._id)), audience: 'all' };
+  }
+
+  const requested: string[] = Array.isArray(body?.customer_ids)
+    ? body.customer_ids.map(String)
+    : body?.customer_id ? [String(body.customer_id)] : [];
+  const validIds = Array.from(new Set(requested.filter((id) => Types.ObjectId.isValid(id))));
+  if (validIds.length === 0) return { ids: [], audience: 'selected', error: 'Select at least one customer' };
+
+  const customers = await Customer.find({ _id: { $in: validIds } }, { _id: 1 });
+  return { ids: customers.map((c) => String(c._id)), audience: 'selected' };
+}
+
+async function createAnnouncement(body: any) {
+  const input = readAnnouncementInput(body);
+  if ('error' in input) return { error: input.error, status: 400 };
+
+  const recipients = await resolveRecipients(body);
+  if (recipients.error) return { error: recipients.error, status: 400 };
+
+  const announcement = await Announcement.create({
+    ...input,
+    audience: recipients.audience,
+    recipient_count: recipients.ids.length,
+  });
+
+  await Notification.insertMany(
+    recipients.ids.map((id) => ({
+      customer_id: id,
+      announcement_id: announcement._id,
+      title: input.title,
+      body: input.body,
+      type: input.type,
+      read: false,
+    }))
+  );
+
+  return { announcement, recipients: recipients.ids.length };
+}
+
+router.get('/notifications', asyncHandler(async (_req, res) => {
+  const items = await Announcement.find().sort({ created_at: -1 }).limit(50);
+  res.json(items);
+}));
+
+router.post('/notifications/send', asyncHandler(async (req, res) => {
+  const result = await createAnnouncement(req.body);
+  if ('error' in result) return res.status(result.status ?? 400).json({ message: result.error });
+  res.status(201).json({ ok: true, recipients: result.recipients, announcement: result.announcement });
+}));
+
+// Backwards-compatible alias for older clients
 router.post('/notifications/broadcast', asyncHandler(async (req, res) => {
-  const { title, body, type } = req.body ?? {};
-  if (!title || !body) return res.status(400).json({ message: 'title and body are required' });
-  const customers = await Customer.find({}, { _id: 1 });
-  if (customers.length === 0) return res.json({ ok: true, recipients: 0 });
-  const docs = customers.map((c) => ({ customer_id: c._id, title, body, type: type || 'info', read: false }));
-  await Notification.insertMany(docs);
-  res.json({ ok: true, recipients: docs.length });
+  const result = await createAnnouncement({ ...(req.body ?? {}), all: true });
+  if ('error' in result) return res.status(result.status ?? 400).json({ message: result.error });
+  res.status(201).json({ ok: true, recipients: result.recipients, announcement: result.announcement });
+}));
+
+router.patch('/notifications/:id', asyncHandler(async (req, res) => {
+  const input = readAnnouncementInput(req.body);
+  if ('error' in input) return res.status(400).json({ message: input.error });
+
+  const announcement = await Announcement.findByIdAndUpdate(
+    req.params.id,
+    { $set: { title: input.title, body: input.body, type: input.type } },
+    { new: true, runValidators: true }
+  );
+  if (!announcement) return res.status(404).json({ message: 'Announcement not found' });
+
+  // Keep every customer's copy in sync with the edited message.
+  await Notification.updateMany(
+    { announcement_id: announcement._id },
+    { $set: { title: input.title, body: input.body, type: input.type } }
+  );
+
+  res.json({ ok: true, announcement });
+}));
+
+router.delete('/notifications/:id', asyncHandler(async (req, res) => {
+  const announcement = await Announcement.findByIdAndDelete(req.params.id);
+  if (!announcement) return res.status(404).json({ message: 'Announcement not found' });
+
+  await Notification.deleteMany({ announcement_id: announcement._id });
+  res.json({ ok: true });
 }));
 
 // Generic image upload (returns Cloudinary URL + public_id)
@@ -244,6 +340,60 @@ router.get('/special-requests', asyncHandler(async (_req, res) => {
   res.json(items);
 }));
 
+type SpecialRequestStatus = 'pending' | 'quoted' | 'accepted' | 'declined' | 'closed';
+
+interface RequestNotification {
+  title: string;
+  body: string;
+  type: 'info' | 'success' | 'warning';
+}
+
+function buildRequestNotification(item: any, status: SpecialRequestStatus): RequestNotification | null {
+  const shootType = String(item.shoot_type ?? 'special shoot');
+  const price = typeof item.quoted_price_pence === 'number'
+    ? `Â£${(item.quoted_price_pence / 100).toFixed(2)}`
+    : null;
+  const note = typeof item.admin_note === 'string' && item.admin_note.trim()
+    ? ` Studio note: ${item.admin_note.trim()}`
+    : '';
+
+  switch (status) {
+    case 'accepted':
+      return {
+        title: 'Your special shoot request was accepted',
+        body: `Great news â€” your "${shootType}" request has been accepted.${price ? ` Quoted price: ${price}.` : ''}${note} You can now continue with booking.`,
+        type: 'success',
+      };
+    case 'quoted':
+      return {
+        title: 'A quote is ready for your special shoot',
+        body: `Your "${shootType}" request has a custom quote.${price ? ` Quoted price: ${price}.` : ''}${note}`,
+        type: 'info',
+      };
+    case 'declined':
+      return {
+        title: 'Update on your special shoot request',
+        body: `Your "${shootType}" request was declined.${note}`,
+        type: 'warning',
+      };
+    case 'closed':
+      return {
+        title: 'Update on your special shoot request',
+        body: `Your "${shootType}" request was closed.${note}`,
+        type: 'info',
+      };
+    default:
+      return null;
+  }
+}
+
+async function notifyCustomer(item: any, status: SpecialRequestStatus) {
+  const payload = buildRequestNotification(item, status);
+  if (!payload) return null;
+  await Notification.create({ customer_id: item.customer_id, ...payload, read: false });
+  return payload;
+}
+
 router.patch('/special-requests/:id', asyncHandler(async (req, res) => {
   const allowed = ['status', 'quoted_price_pence', 'admin_note'] as const;
   const patch: Record<string, unknown> = {};
@@ -252,28 +402,39 @@ router.patch('/special-requests/:id', asyncHandler(async (req, res) => {
   const item = await SpecialRequest.findByIdAndUpdate(req.params.id, patch, { new: true }).populate('customers');
   if (!item) return res.status(404).json({ message: 'Special request not found' });
 
-  // Notify customer when a quote is sent or status changes meaningfully
-  if (patch.status === 'quoted' || patch.quoted_price_pence !== undefined) {
-    const price = (item as any).quoted_price_pence;
-    const priceText = typeof price === 'number' ? ` Quoted price: £${(price / 100).toFixed(2)}.` : '';
-    await Notification.create({
-      customer_id: (item as any).customer_id,
-      title: 'Special shoot request update',
-      body: `Your special shoot request "${(item as any).shoot_type}" was updated.${priceText}${(item as any).admin_note ? ` Note: ${(item as any).admin_note}` : ''}`,
-      type: 'info',
-      read: false,
-    });
-  } else if (patch.status === 'declined' || patch.status === 'closed') {
-    await Notification.create({
-      customer_id: (item as any).customer_id,
-      title: 'Special shoot request update',
-      body: `Your special shoot request "${(item as any).shoot_type}" was marked as ${patch.status}.`,
-      type: 'info',
-      read: false,
-    });
-  }
+  const changedStatus = patch.status as SpecialRequestStatus | undefined;
+  const notifyAs = changedStatus
+    ?? (patch.quoted_price_pence !== undefined ? (item.status as SpecialRequestStatus) : null);
+  if (notifyAs) await notifyCustomer(item, notifyAs);
 
   res.json(item);
+}));
+
+// Explicit "accepted" action: updates status and guarantees a customer notification.
+router.post('/special-requests/:id/notify-accepted', asyncHandler(async (req, res) => {
+  const item = await SpecialRequest.findByIdAndUpdate(
+    req.params.id,
+    { $set: { status: 'accepted' } },
+    { new: true }
+  ).populate('customers');
+  if (!item) return res.status(404).json({ message: 'Special request not found' });
+
+  const notification = await notifyCustomer(item, 'accepted');
+  res.json({ ok: true, request: item, notification });
+}));
+
+// Explicit "declined" action: updates status and guarantees a customer notification.
+router.post('/special-requests/:id/notify-declined', asyncHandler(async (req, res) => {
+  const note = typeof req.body?.admin_note === 'string' ? req.body.admin_note.trim() : '';
+  const item = await SpecialRequest.findByIdAndUpdate(
+    req.params.id,
+    { $set: { status: 'declined', ...(note ? { admin_note: note } : {}) } },
+    { new: true }
+  ).populate('customers');
+  if (!item) return res.status(404).json({ message: 'Special request not found' });
+
+  const notification = await notifyCustomer(item, 'declined');
+  res.json({ ok: true, request: item, notification });
 }));
 
 // Gallery
@@ -329,3 +490,4 @@ router.delete('/gallery/:id', asyncHandler(async (req, res) => {
 }));
 
 export default router;
+

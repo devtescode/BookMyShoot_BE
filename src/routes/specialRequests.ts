@@ -3,7 +3,7 @@ import multer from 'multer';
 import { requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../utils/asyncHandler';
 import { SpecialRequest } from '../models/SpecialRequest';
-import { uploadImageBuffer } from '../utils/cloudinary';
+import { deleteCloudinaryImage, uploadImageBuffer } from '../utils/cloudinary';
 
 const router = Router();
 
@@ -56,6 +56,58 @@ router.get(
   asyncHandler(async (req, res) => {
     const items = await SpecialRequest.find({ customer_id: req.user!.id }).sort({ created_at: -1 });
     res.json(items);
+  })
+);
+
+const editableStatuses = new Set(['pending', 'quoted']);
+
+router.patch(
+  '/:id',
+  requireAuth,
+  upload.single('image'),
+  asyncHandler(async (req, res) => {
+    const item = await SpecialRequest.findOne({ _id: req.params.id, customer_id: req.user!.id });
+    if (!item) return res.status(404).json({ message: 'Special request not found' });
+    if (!editableStatuses.has(item.status)) {
+      return res.status(400).json({ message: 'This request can no longer be edited.' });
+    }
+
+    const { shoot_type, preferred_date, preferred_time, location, description, budget_note } = req.body ?? {};
+    const nextShootType = shoot_type !== undefined ? String(shoot_type).trim() : item.shoot_type;
+    const nextDescription = description !== undefined ? String(description).trim() : item.description;
+    if (!nextShootType) return res.status(400).json({ message: 'Shoot type is required' });
+    if (!nextDescription) return res.status(400).json({ message: 'Please describe the shoot you want' });
+
+    item.shoot_type = nextShootType;
+    item.description = nextDescription;
+    item.preferred_date = preferred_date !== undefined ? (preferred_date ? String(preferred_date) : null) : item.preferred_date;
+    item.preferred_time = preferred_time !== undefined ? (preferred_time ? String(preferred_time) : null) : item.preferred_time;
+    item.location = location !== undefined ? (location ? String(location).trim() : '') : item.location;
+    item.budget_note = budget_note !== undefined ? (budget_note ? String(budget_note).trim() : null) : item.budget_note;
+
+    if (req.file) {
+      const uploaded = await uploadImageBuffer(req.file.buffer, { folder: 'bookmyshoot/special-requests', filename: req.file.originalname });
+      if (item.reference_image_public_id) await deleteCloudinaryImage(item.reference_image_public_id);
+      item.reference_image_url = uploaded.url;
+      item.reference_image_public_id = uploaded.publicId;
+    }
+
+    await item.save();
+    res.json(item.toJSON());
+  })
+);
+
+router.delete(
+  '/:id',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const item = await SpecialRequest.findOne({ _id: req.params.id, customer_id: req.user!.id });
+    if (!item) return res.status(404).json({ message: 'Special request not found' });
+    if (item.status === 'closed') return res.status(400).json({ message: 'This request has already been withdrawn.' });
+
+    if (item.reference_image_public_id) await deleteCloudinaryImage(item.reference_image_public_id);
+    await SpecialRequest.deleteOne({ _id: item._id });
+    res.json({ success: true });
   })
 );
 
