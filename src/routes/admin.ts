@@ -16,6 +16,8 @@ import { Notification } from '../models/Notification';
 import { Announcement } from '../models/Announcement';
 import { GalleryImage } from '../models/GalleryImage';
 import { SpecialRequest } from '../models/SpecialRequest';
+import { SpecialRequestMessage } from '../models/SpecialRequestMessage';
+import { AdminNotification } from '../models/AdminNotification';
 import { uploadImageBuffer, deleteCloudinaryImage, extractCloudinaryPublicId } from '../utils/cloudinary';
 
 const router = Router();
@@ -340,7 +342,7 @@ router.get('/special-requests', asyncHandler(async (_req, res) => {
   res.json(items);
 }));
 
-type SpecialRequestStatus = 'pending' | 'quoted' | 'accepted' | 'declined' | 'closed';
+type SpecialRequestStatus = 'pending' | 'quoted' | 'accepted' | 'declined' | 'closed' | 'completed';
 
 interface RequestNotification {
   title: string;
@@ -382,6 +384,12 @@ function buildRequestNotification(item: any, status: SpecialRequestStatus): Requ
         body: `Your "${shootType}" request was closed.${note}`,
         type: 'info',
       };
+    case 'completed':
+      return {
+        title: 'Your special shoot request is completed',
+        body: `Your "${shootType}" request has been marked as completed.${note}`,
+        type: 'success',
+      };
     default:
       return null;
   }
@@ -399,6 +407,9 @@ router.patch('/special-requests/:id', asyncHandler(async (req, res) => {
   const patch: Record<string, unknown> = {};
   for (const k of allowed) if (req.body?.[k] !== undefined) patch[k] = req.body[k];
 
+  if (patch.status === 'accepted') patch.accepted_at = new Date();
+  if (patch.status === 'completed') patch.completed_at = new Date();
+
   const item = await SpecialRequest.findByIdAndUpdate(req.params.id, patch, { new: true }).populate('customers');
   if (!item) return res.status(404).json({ message: 'Special request not found' });
 
@@ -414,7 +425,7 @@ router.patch('/special-requests/:id', asyncHandler(async (req, res) => {
 router.post('/special-requests/:id/notify-accepted', asyncHandler(async (req, res) => {
   const item = await SpecialRequest.findByIdAndUpdate(
     req.params.id,
-    { $set: { status: 'accepted' } },
+    { $set: { status: 'accepted', accepted_at: new Date() } },
     { new: true }
   ).populate('customers');
   if (!item) return res.status(404).json({ message: 'Special request not found' });
@@ -434,6 +445,20 @@ router.post('/special-requests/:id/notify-declined', asyncHandler(async (req, re
   if (!item) return res.status(404).json({ message: 'Special request not found' });
 
   const notification = await notifyCustomer(item, 'declined');
+  res.json({ ok: true, request: item, notification });
+}));
+
+// Explicit "completed" action: updates status and guarantees a customer notification.
+router.post('/special-requests/:id/notify-completed', asyncHandler(async (req, res) => {
+  const note = typeof req.body?.admin_note === 'string' ? req.body.admin_note.trim() : '';
+  const item = await SpecialRequest.findByIdAndUpdate(
+    req.params.id,
+    { $set: { status: 'completed', completed_at: new Date(), ...(note ? { admin_note: note } : {}) } },
+    { new: true }
+  ).populate('customers');
+  if (!item) return res.status(404).json({ message: 'Special request not found' });
+
+  const notification = await notifyCustomer(item, 'completed');
   res.json({ ok: true, request: item, notification });
 }));
 
@@ -487,6 +512,100 @@ router.delete('/gallery/:id', asyncHandler(async (req, res) => {
 
   await item.deleteOne();
   res.json({ ok: true });
+}));
+
+
+// --- Special request messages (admin side) ---
+
+router.get('/special-requests/:id/messages', asyncHandler(async (req, res) => {
+  const item = await SpecialRequest.findById(req.params.id).populate('customers');
+  if (!item) return res.status(404).json({ message: 'Special request not found' });
+
+  // Mark customer messages as delivered when admin fetches
+  await SpecialRequestMessage.updateMany(
+    { special_request_id: item._id, sender_role: 'customer', status: 'sent' },
+    { $set: { status: 'delivered', delivered_at: new Date() } }
+  );
+
+  const messages = await SpecialRequestMessage.find({ special_request_id: item._id }).sort({ created_at: 1 });
+  res.json(messages);
+}));
+
+router.post('/special-requests/:id/messages', asyncHandler(async (req, res) => {
+  const item = await SpecialRequest.findById(req.params.id).populate('customers');
+  if (!item) return res.status(404).json({ message: 'Special request not found' });
+
+  const message = String(req.body?.message ?? '').trim();
+  if (!message) return res.status(400).json({ message: 'Message cannot be empty' });
+  if (message.length > 2000) return res.status(400).json({ message: 'Message is too long' });
+
+  const doc = await SpecialRequestMessage.create({
+    special_request_id: item._id,
+    customer_id: item.customer_id,
+    sender_id: req.user!.id,
+    sender_role: 'admin',
+    message,
+    status: 'sent',
+  });
+
+  // Notify the customer (in-app notification)
+  const customerId = (item as any).customer_id?._id ? String((item as any).customer_id._id) : String(item.customer_id);
+  await Notification.create({
+    customer_id: customerId,
+    title: 'New message from BookMyShoot',
+    body: `${item.shoot_type}: ${message.slice(0, 120)}${message.length > 120 ? '…' : ''}`,
+    type: 'info',
+    is_read: false,
+    link: '/dashboard/special-requests?request=' + String(item._id),
+  });
+
+  res.status(201).json(doc.toJSON());
+}));
+
+router.post('/special-requests/:id/messages/read', asyncHandler(async (req, res) => {
+  const item = await SpecialRequest.findById(req.params.id);
+  if (!item) return res.status(404).json({ message: 'Special request not found' });
+
+  const now = new Date();
+  const result = await SpecialRequestMessage.updateMany(
+    { special_request_id: item._id, sender_role: 'customer', status: { $ne: 'read' } },
+    { $set: { status: 'read', read_at: now, delivered_at: now } }
+  );
+
+  res.json({ ok: true, updated: result.modifiedCount ?? 0 });
+}));
+
+router.get('/messages/unread-summary', asyncHandler(async (_req, res) => {
+  const rows = await SpecialRequestMessage.aggregate([
+    { $match: { sender_role: 'customer', status: { $ne: 'read' } } },
+    { $group: { _id: '$special_request_id', count: { $sum: 1 } } },
+  ]);
+  const byRequest: Record<string, number> = {};
+  let total = 0;
+  for (const row of rows) {
+    const id = String(row._id);
+    const count = Number(row.count) || 0;
+    byRequest[id] = count;
+    total += count;
+  }
+  res.json({ total, byRequest });
+}));
+
+// Admin notifications
+router.get('/notifications', asyncHandler(async (_req, res) => {
+  const items = await AdminNotification.find().sort({ created_at: -1 }).limit(100);
+  res.json(items);
+}));
+
+router.post('/notifications/read-all', asyncHandler(async (_req, res) => {
+  await AdminNotification.updateMany({ is_read: false }, { $set: { is_read: true } });
+  res.json({ ok: true });
+}));
+
+router.patch('/notifications/:id/read', asyncHandler(async (req, res) => {
+  const item = await AdminNotification.findByIdAndUpdate(req.params.id, { $set: { is_read: true } }, { new: true });
+  if (!item) return res.status(404).json({ message: 'Notification not found' });
+  res.json(item);
 }));
 
 export default router;

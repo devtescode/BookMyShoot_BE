@@ -11,10 +11,12 @@ const specialRequestSchema = new Schema(
     reference_image_url: { type: String, default: null },
     reference_image_public_id: { type: String, default: null },
     budget_note: { type: String, default: null },
-    status: { type: String, enum: ['pending', 'quoted', 'accepted', 'declined', 'closed'], default: 'pending' },
+    status: { type: String, enum: ['pending', 'quoted', 'accepted', 'declined', 'closed', 'completed'], default: 'pending' },
     quoted_price_pence: { type: Number, default: null },
     currency: { type: String, default: 'GBP' },
     admin_note: { type: String, default: null },
+    accepted_at: { type: Date, default: null },
+    completed_at: { type: Date, default: null },
   },
   {
     timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' },

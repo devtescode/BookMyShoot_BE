@@ -1,8 +1,12 @@
-﻿import { Router } from 'express';
+import { Router } from 'express';
 import multer from 'multer';
+import mongoose from 'mongoose';
 import { requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../utils/asyncHandler';
 import { SpecialRequest } from '../models/SpecialRequest';
+import { SpecialRequestMessage } from '../models/SpecialRequestMessage';
+import { Notification } from '../models/Notification';
+import { AdminNotification } from '../models/AdminNotification';
 import { deleteCloudinaryImage, uploadImageBuffer } from '../utils/cloudinary';
 
 const router = Router();
@@ -15,6 +19,11 @@ const upload = multer({
     cb(null, true);
   },
 });
+
+async function getOwnedRequest(requestId: string, customerId: string) {
+  if (!mongoose.isValidObjectId(requestId)) return null;
+  return SpecialRequest.findOne({ _id: requestId, customer_id: customerId });
+}
 
 router.post(
   '/',
@@ -56,6 +65,28 @@ router.get(
   asyncHandler(async (req, res) => {
     const items = await SpecialRequest.find({ customer_id: req.user!.id }).sort({ created_at: -1 });
     res.json(items);
+  })
+);
+
+// Unread message counts for the logged-in customer (across their requests)
+router.get(
+  '/unread-summary',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const customerId = req.user!.id;
+    const rows = await SpecialRequestMessage.aggregate([
+      { $match: { customer_id: new mongoose.Types.ObjectId(customerId), sender_role: 'admin', status: { $ne: 'read' } } },
+      { $group: { _id: '$special_request_id', count: { $sum: 1 } } },
+    ]);
+    const byRequest: Record<string, number> = {};
+    let total = 0;
+    for (const row of rows) {
+      const id = String(row._id);
+      const count = Number(row.count) || 0;
+      byRequest[id] = count;
+      total += count;
+    }
+    res.json({ total, byRequest });
   })
 );
 
@@ -108,6 +139,76 @@ router.delete(
     if (item.reference_image_public_id) await deleteCloudinaryImage(item.reference_image_public_id);
     await SpecialRequest.deleteOne({ _id: item._id });
     res.json({ success: true });
+  })
+);
+
+// --- Messages (customer side) ---
+
+router.get(
+  '/:id/messages',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const item = await getOwnedRequest(req.params.id, req.user!.id);
+    if (!item) return res.status(404).json({ message: 'Special request not found' });
+
+    // Mark admin messages as delivered when customer fetches the conversation
+    await SpecialRequestMessage.updateMany(
+      { special_request_id: item._id, sender_role: 'admin', status: 'sent' },
+      { $set: { status: 'delivered', delivered_at: new Date() } }
+    );
+
+    const messages = await SpecialRequestMessage.find({ special_request_id: item._id }).sort({ created_at: 1 });
+    res.json(messages);
+  })
+);
+
+router.post(
+  '/:id/messages',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const item = await getOwnedRequest(req.params.id, req.user!.id);
+    if (!item) return res.status(404).json({ message: 'Special request not found' });
+
+    const message = String(req.body?.message ?? '').trim();
+    if (!message) return res.status(400).json({ message: 'Message cannot be empty' });
+    if (message.length > 2000) return res.status(400).json({ message: 'Message is too long' });
+
+    const doc = await SpecialRequestMessage.create({
+      special_request_id: item._id,
+      customer_id: item.customer_id,
+      sender_id: req.user!.id,
+      sender_role: 'customer',
+      message,
+      status: 'sent',
+    });
+
+    // Notify admin
+    await AdminNotification.create({
+      title: 'New message on a special request',
+      body: `${item.shoot_type}: ${message.slice(0, 120)}${message.length > 120 ? '…' : ''}`,
+      type: 'info',
+      link: `/admin/dashboard/special-requests?request=${String(item._id)}`,
+      metadata: { special_request_id: String(item._id), message_id: String(doc._id) },
+    });
+
+    res.status(201).json(doc.toJSON());
+  })
+);
+
+router.post(
+  '/:id/messages/read',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const item = await getOwnedRequest(req.params.id, req.user!.id);
+    if (!item) return res.status(404).json({ message: 'Special request not found' });
+
+    const now = new Date();
+    const result = await SpecialRequestMessage.updateMany(
+      { special_request_id: item._id, sender_role: 'admin', status: { $ne: 'read' } },
+      { $set: { status: 'read', read_at: now, delivered_at: now } }
+    );
+
+    res.json({ ok: true, updated: result.modifiedCount ?? 0 });
   })
 );
 
