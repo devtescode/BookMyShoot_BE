@@ -591,18 +591,18 @@ router.get('/messages/unread-summary', asyncHandler(async (_req, res) => {
   res.json({ total, byRequest });
 }));
 
-// Admin notifications
-router.get('/notifications', asyncHandler(async (_req, res) => {
+// Admin inbox notifications (message/system alerts for admin)
+router.get('/message-notifications', asyncHandler(async (_req, res) => {
   const items = await AdminNotification.find().sort({ created_at: -1 }).limit(100);
   res.json(items);
 }));
 
-router.post('/notifications/read-all', asyncHandler(async (_req, res) => {
+router.post('/message-notifications/read-all', asyncHandler(async (_req, res) => {
   await AdminNotification.updateMany({ is_read: false }, { $set: { is_read: true } });
   res.json({ ok: true });
 }));
 
-router.patch('/notifications/:id/read', asyncHandler(async (req, res) => {
+router.patch('/message-notifications/:id/read', asyncHandler(async (req, res) => {
   const item = await AdminNotification.findByIdAndUpdate(req.params.id, { $set: { is_read: true } }, { new: true });
   if (!item) return res.status(404).json({ message: 'Notification not found' });
   res.json(item);
