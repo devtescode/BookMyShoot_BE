@@ -12,7 +12,7 @@ Express API using Mongoose. It serves the BookMyShoot frontend at `http://localh
    - `MONGODB_URI` (paste your MongoDB connection string)
    - `JWT_SECRET` (long random string)
    - `PORT` (default 5000)
-   - `CLIENT_URL` (frontend URL, default `http://localhost:5173`)
+   - `CLIENT_URL` (comma-separated frontend origins allowed by CORS, e.g. `http://localhost:5173,https://book-my-shoot-theta.vercel.app`; Vercel `*.vercel.app` preview URLs are allowed automatically)
 3. Start the API:
    ```bash
    npm run dev

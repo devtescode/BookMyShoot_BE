@@ -1,5 +1,5 @@
 ﻿import express from 'express';
-import cors from 'cors';
+import cors, { type CorsOptions } from 'cors';
 import path from 'path';
 import authRoutes from './routes/auth';
 import adminAuthRoutes from './routes/adminAuth';
@@ -14,10 +14,32 @@ import adminRoutes from './routes/admin';
 
 export const app = express();
 
-app.use(cors({
-  origin: process.env.CLIENT_URL?.split(',').map((s) => s.trim()) || true,
+// Origins allowed to call the API from a browser (comma-separated CLIENT_URL + defaults).
+const allowedOrigins = Array.from(new Set([
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'https://book-my-shoot-theta.vercel.app',
+  ...(process.env.CLIENT_URL || '').split(',').map((s) => s.trim()).filter(Boolean),
+]));
+
+const isVercelPreview = (origin: string) => /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin);
+
+const corsOptions: CorsOptions = {
+  origin(origin, callback) {
+    // Non-browser requests (no Origin), configured origins, and Vercel previews are allowed.
+    if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin) || isVercelPreview(origin)) {
+      callback(null, origin || true);
+      return;
+    }
+    callback(null, false);
+  },
   credentials: true,
-}));
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  optionsSuccessStatus: 204,
+};
+
+app.use(cors(corsOptions));
 app.use(express.json());
 app.use('/uploads', express.static(path.resolve(process.cwd(), 'uploads')));
 
