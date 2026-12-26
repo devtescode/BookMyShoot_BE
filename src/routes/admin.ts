@@ -19,6 +19,7 @@ import { SpecialRequest } from '../models/SpecialRequest';
 import { SpecialRequestMessage } from '../models/SpecialRequestMessage';
 import { AdminNotification } from '../models/AdminNotification';
 import { uploadImageBuffer, deleteCloudinaryImage, extractCloudinaryPublicId } from '../utils/cloudinary';
+import { refundStripePayment } from '../utils/paymentService';
 
 const router = Router();
 
@@ -66,12 +67,30 @@ router.get('/payments', asyncHandler(async (_req, res) => {
 router.post('/payments/:id/refund', asyncHandler(async (req, res) => {
   const payment = await Payment.findById(req.params.id);
   if (!payment) return res.status(404).json({ message: 'Payment not found' });
-  payment.payment_status = 'refunded';
-  payment.refunded_at = new Date();
-  await payment.save();
+  if (payment.payment_status === 'refunded') {
+    return res.status(400).json({ message: 'This payment has already been refunded' });
+  }
+  if (payment.payment_status !== 'successful') {
+    return res.status(400).json({ message: 'Only successful payments can be refunded' });
+  }
+
+  try {
+    await refundStripePayment(payment);
+  } catch (err) {
+    console.error('Stripe refund failed:', err);
+    return res.status(502).json({ message: 'Stripe could not process the refund. Please try again.' });
+  }
+
+  // Atomic guard against concurrent refund requests.
+  const refunded = await Payment.findOneAndUpdate(
+    { _id: payment._id, payment_status: 'successful' },
+    { $set: { payment_status: 'refunded', refunded_at: new Date() } },
+    { new: true }
+  );
+  if (!refunded) return res.status(409).json({ message: 'This payment has already been refunded' });
 
   await Booking.findByIdAndUpdate(payment.booking_id, { payment_status: 'refunded', booking_status: 'refunded' });
-  res.json(payment);
+  res.json(refunded);
 }));
 
 // Customers

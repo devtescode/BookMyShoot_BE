@@ -10,6 +10,11 @@ const paymentSchema = new Schema(
     payment_status: { type: String, enum: ['pending', 'successful', 'failed', 'refunded'], default: 'pending' },
     provider: { type: String, default: 'stripe' },
     provider_reference: { type: String, default: null },
+    stripe_session_id: { type: String, default: null },
+    stripe_payment_intent: { type: String, default: null },
+    checkout_attempt: { type: Number, default: 0 },
+    paid_at: { type: Date, default: null },
+    failure_reason: { type: String, default: null },
     refunded_at: { type: Date, default: null },
   },
   {
@@ -28,7 +33,11 @@ const paymentSchema = new Schema(
   }
 );
 
+// One payment per booking prevents duplicate charges / duplicate checkout rows.
+paymentSchema.index({ booking_id: 1 }, { unique: true });
+paymentSchema.index({ stripe_session_id: 1 }, { sparse: true });
+paymentSchema.index({ stripe_payment_intent: 1 }, { sparse: true });
+
 paymentSchema.virtual('bookings', { ref: 'Booking', localField: 'booking_id', foreignField: '_id', justOne: true });
 
 export const Payment = mongoose.model('Payment', paymentSchema);
-

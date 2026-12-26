@@ -1,0 +1,186 @@
+import { Booking } from '../models/Booking';
+import { Payment } from '../models/Payment';
+import { Notification } from '../models/Notification';
+import { getStripe } from '../config/stripe';
+
+export const UNPAYABLE_BOOKING_STATUSES = ['cancelled', 'rejected', 'refunded'];
+
+export interface FulfillPaymentInput {
+  sessionId?: string | null;
+  paymentIntentId?: string | null;
+  bookingId?: string | null;
+  paymentId?: string | null;
+  /** Verified amount from Stripe, in minor units. */
+  amountPence?: number | null;
+  /** Verified currency from Stripe (e.g. 'gbp'). */
+  currency?: string | null;
+  /** When called from an authenticated endpoint, the caller's customer id. */
+  expectedCustomerId?: string | null;
+}
+
+export interface FulfillPaymentResult {
+  fulfilled: boolean;
+  reason?: 'not_found' | 'ownership_mismatch' | 'amount_mismatch' | 'currency_mismatch' | 'already_recorded' | 'booking_unpayable';
+  payment?: any;
+  booking?: any;
+}
+
+/**
+ * Idempotently mark a payment as successful and confirm the linked booking.
+ * Every check uses authoritative DB values; Stripe-supplied amounts are cross-checked.
+ */
+export async function fulfillPaidPayment(input: FulfillPaymentInput): Promise<FulfillPaymentResult> {
+  const or: Record<string, unknown>[] = [];
+  if (input.paymentId) or.push({ _id: input.paymentId });
+  if (input.bookingId) or.push({ booking_id: input.bookingId });
+  if (input.sessionId) or.push({ stripe_session_id: input.sessionId });
+  if (input.paymentIntentId) or.push({ stripe_payment_intent: input.paymentIntentId });
+  if (or.length === 0) return { fulfilled: false, reason: 'not_found' };
+
+  const payment = await Payment.findOne({ $or: or });
+  if (!payment) return { fulfilled: false, reason: 'not_found' };
+
+  const booking = await Booking.findById(payment.booking_id);
+  if (!booking) return { fulfilled: false, reason: 'not_found' };
+
+  if (input.expectedCustomerId && String(payment.customer_id) !== String(input.expectedCustomerId)) {
+    return { fulfilled: false, reason: 'ownership_mismatch' };
+  }
+
+  const expectedAmount = Number(booking.amount_pence);
+  if (Number(payment.amount_pence) !== expectedAmount) {
+    console.error('Payment/booking amount mismatch', { paymentId: payment.id, bookingId: booking.id });
+    return { fulfilled: false, reason: 'amount_mismatch' };
+  }
+  if (input.amountPence != null && Number(input.amountPence) !== expectedAmount) {
+    console.error('Stripe amount does not match booking', {
+      paymentId: payment.id,
+      stripeAmount: input.amountPence,
+      expectedAmount,
+    });
+    return { fulfilled: false, reason: 'amount_mismatch' };
+  }
+  if (
+    input.currency &&
+    String(input.currency).toLowerCase() !== String(booking.currency || 'GBP').toLowerCase()
+  ) {
+    return { fulfilled: false, reason: 'currency_mismatch' };
+  }
+
+  // Atomic guard: only one concurrent webhook / verify call can transition pending -> successful.
+  const settledPayment = await Payment.findOneAndUpdate(
+    {
+      _id: payment._id,
+      payment_status: { $nin: ['successful', 'refunded'] },
+    },
+    {
+      $set: {
+        payment_status: 'successful',
+        provider: 'stripe',
+        provider_reference: input.paymentIntentId || input.sessionId || payment.provider_reference,
+        stripe_session_id: input.sessionId || payment.stripe_session_id,
+        stripe_payment_intent: input.paymentIntentId || payment.stripe_payment_intent,
+        paid_at: new Date(),
+        failure_reason: null,
+      },
+    },
+    { new: true }
+  );
+
+  if (!settledPayment) {
+    return {
+      fulfilled: false,
+      reason: 'already_recorded',
+      payment: await Payment.findById(payment._id),
+      booking: await Booking.findById(booking._id),
+    };
+  }
+
+  // If the customer cancelled while checkout was in flight, refund automatically rather than confirming.
+  if (UNPAYABLE_BOOKING_STATUSES.includes(String(booking.booking_status))) {
+    if (settledPayment.stripe_payment_intent) {
+      try {
+        await getStripe().refunds.create(
+          { payment_intent: settledPayment.stripe_payment_intent, reason: 'requested_by_customer' },
+          { idempotencyKey: `auto-refund-${settledPayment._id.toString()}` }
+        );
+      } catch (err) {
+        console.error('Automatic refund after late payment failed:', err);
+      }
+    }
+    await Payment.updateOne(
+      { _id: settledPayment._id },
+      { $set: { payment_status: 'refunded', refunded_at: new Date() } }
+    );
+    return {
+      fulfilled: false,
+      reason: 'booking_unpayable',
+      payment: await Payment.findById(settledPayment._id),
+      booking: await Booking.findById(booking._id),
+    };
+  }
+
+  const confirmedBooking = await Booking.findOneAndUpdate(
+    { _id: booking._id, booking_status: { $nin: UNPAYABLE_BOOKING_STATUSES } },
+    { $set: { booking_status: 'confirmed', payment_status: 'paid' } },
+    { new: true }
+  ).populate('packages');
+
+  await Notification.create({
+    customer_id: String(payment.customer_id),
+    title: 'Payment received — booking confirmed',
+    body: `Your payment for booking ${booking.booking_reference} was received. Your photoshoot is confirmed.`,
+    type: 'success',
+    is_read: false,
+    link: '/dashboard/bookings',
+  });
+
+  return { fulfilled: true, payment: settledPayment, booking: confirmedBooking };
+}
+
+export async function markPaymentFailed(input: {
+  bookingId?: string | null;
+  sessionId?: string | null;
+  paymentIntentId?: string | null;
+  reason?: string;
+}): Promise<void> {
+  const or: Record<string, unknown>[] = [];
+  if (input.bookingId) or.push({ booking_id: input.bookingId });
+  if (input.sessionId) or.push({ stripe_session_id: input.sessionId });
+  if (input.paymentIntentId) or.push({ stripe_payment_intent: input.paymentIntentId });
+  if (or.length === 0) return;
+
+  // Never overwrite a successful or refunded payment.
+  const payment = await Payment.findOneAndUpdate(
+    { $or: or, payment_status: { $nin: ['successful', 'refunded'] } },
+    {
+      $set: {
+        payment_status: 'failed',
+        failure_reason: input.reason ?? 'Payment was not completed',
+        stripe_session_id: null,
+        checkout_attempt: 0,
+      },
+    },
+    { new: true }
+  );
+  if (!payment) return;
+
+  await Booking.updateOne(
+    { _id: payment.booking_id, payment_status: { $ne: 'paid' }, booking_status: { $nin: UNPAYABLE_BOOKING_STATUSES } },
+    { $set: { booking_status: 'awaiting_payment', payment_status: 'unpaid' } }
+  );
+}
+
+/** Issue a real Stripe refund for a successful payment (idempotent). */
+export async function refundStripePayment(payment: any): Promise<void> {
+  if (payment.payment_status !== 'successful') return;
+  const intent = payment.stripe_payment_intent || (String(payment.provider_reference || '').startsWith('pi_') ? payment.provider_reference : null);
+  if (!intent) {
+    console.warn('No Stripe PaymentIntent on payment; recording DB-only refund', { paymentId: payment.id });
+    return;
+  }
+  await getStripe().refunds.create(
+    { payment_intent: intent },
+    { idempotencyKey: `refund-${String(payment._id)}` }
+  );
+}

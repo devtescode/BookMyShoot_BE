@@ -11,6 +11,7 @@ import favouriteRoutes from './routes/favourites';
 import reviewRoutes from './routes/reviews';
 import specialRequestRoutes from './routes/specialRequests';
 import adminRoutes from './routes/admin';
+import { handleStripeWebhook } from './routes/webhooks';
 
 export const app = express();
 
@@ -40,6 +41,8 @@ const corsOptions: CorsOptions = {
 };
 
 app.use(cors(corsOptions));
+// Stripe webhooks must receive the exact raw body for signature verification.
+app.post('/api/payments/webhook', express.raw({ type: 'application/json' }), handleStripeWebhook);
 app.use(express.json());
 app.use('/uploads', express.static(path.resolve(process.cwd(), 'uploads')));
 
