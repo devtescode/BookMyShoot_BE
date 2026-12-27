@@ -133,13 +133,40 @@ router.patch(
   '/:id/cancel',
   requireAuth,
   asyncHandler(async (req, res) => {
-    const booking = await Booking.findOne({ _id: req.params.id, customer_id: req.user!.id });
-    if (!booking) return res.status(404).json({ message: 'Booking not found' });
-    if (['completed', 'cancelled', 'refunded', 'rejected'].includes(String(booking.booking_status))) {
-      return res.status(400).json({ message: 'This booking cannot be cancelled' });
+    // Atomically claim cancellation so concurrent cancels / late payment webhooks cannot overwrite.
+    const booking = await Booking.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        customer_id: req.user!.id,
+        booking_status: { $nin: ['completed', 'cancelled', 'refunded', 'rejected'] },
+      },
+      { $set: { booking_status: 'cancelled' } },
+      { new: true }
+    );
+    if (!booking) return res.status(404).json({ message: 'Booking not found or cannot be cancelled' });
+
+    let payment = await Payment.findOne({ booking_id: booking._id });
+    if (payment?.payment_status === 'pending' && payment.stripe_session_id) {
+      // Expire any open checkout session so the customer cannot pay for a cancelled booking.
+      try {
+        await getStripe().checkout.sessions.expire(payment.stripe_session_id);
+      } catch {
+        // Session may already be expired or completed; ignore.
+      }
+      await Payment.findOneAndUpdate(
+        { _id: payment._id, payment_status: 'pending' },
+        {
+          $set: {
+            payment_status: 'failed',
+            failure_reason: 'Booking cancelled before payment',
+            stripe_session_id: null,
+          },
+        }
+      );
+      // Re-read: a webhook may have settled the payment while the session was being expired.
+      payment = await Payment.findById(payment._id);
     }
 
-    const payment = await Payment.findOne({ booking_id: booking._id });
     if (payment?.payment_status === 'successful') {
       try {
         await refundStripePayment(payment);
@@ -149,26 +176,14 @@ router.patch(
           message: 'We could not process your refund with Stripe. Please contact the studio.',
         });
       }
-      payment.payment_status = 'refunded';
-      payment.refunded_at = new Date();
-      await payment.save();
-      booking.payment_status = 'refunded';
-    } else if (payment?.stripe_session_id && payment.payment_status === 'pending') {
-      // Expire any open checkout session so the customer cannot pay for a cancelled booking.
-      try {
-        await getStripe().checkout.sessions.expire(payment.stripe_session_id);
-      } catch {
-        // Session may already be expired or completed; ignore.
-      }
-      payment.payment_status = 'failed';
-      payment.failure_reason = 'Booking cancelled before payment';
-      payment.stripe_session_id = null;
-      await payment.save();
+      await Payment.findOneAndUpdate(
+        { _id: payment._id, payment_status: 'successful' },
+        { $set: { payment_status: 'refunded', refunded_at: new Date() } }
+      );
+      await Booking.updateOne({ _id: booking._id }, { $set: { payment_status: 'refunded' } });
     }
 
-    booking.booking_status = 'cancelled';
-    await booking.save();
-    res.json(booking.toJSON());
+    res.json((await Booking.findById(booking._id))?.toJSON() ?? booking.toJSON());
   })
 );
 

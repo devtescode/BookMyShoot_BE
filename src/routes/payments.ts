@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import type Stripe from 'stripe';
 import { Types } from 'mongoose';
 import { Booking } from '../models/Booking';
 import { Payment } from '../models/Payment';
@@ -9,6 +10,45 @@ import { getFrontendUrl, getStripe, STRIPE_CURRENCY } from '../config/stripe';
 import { fulfillPaidPayment, markPaymentFailed, UNPAYABLE_BOOKING_STATUSES } from '../utils/paymentService';
 
 const router = Router();
+
+/**
+ * Bank transfers on Stripe Checkout require an existing Stripe Customer on the session.
+ * Create/reuse one server-side with a stable idempotency key so concurrent checkouts never
+ * create duplicate Stripe Customers.
+ */
+async function getOrCreateStripeCustomer(stripe: Stripe, customer: any): Promise<string | null> {
+  if (customer?.stripe_customer_id) return String(customer.stripe_customer_id);
+  try {
+    const sc = await stripe.customers.create(
+      {
+        email: customer?.email || undefined,
+        name: [customer?.first_name, customer?.last_name].filter(Boolean).join(' ').trim() || undefined,
+        metadata: { customer_id: String(customer?._id) },
+      },
+      { idempotencyKey: `bms-customer-${String(customer?._id)}` }
+    );
+    await Customer.updateOne(
+      { _id: customer._id, stripe_customer_id: null },
+      { $set: { stripe_customer_id: sc.id } }
+    );
+    return sc.id;
+  } catch (err) {
+    console.error('Could not create Stripe customer for bank transfer:', err);
+    return null;
+  }
+}
+
+/** Return only safe, customer-facing Stripe bank transfer instruction fields. */
+function pickBankTransferInstructions(instructions: any) {
+  return {
+    type: instructions.type ?? null,
+    reference: instructions.reference ?? null,
+    amount_remaining: instructions.amount_remaining ?? null,
+    currency: instructions.currency ?? null,
+    financial_addresses: instructions.financial_addresses ?? [],
+    hosted_instructions_url: instructions.hosted_instructions_url ?? null,
+  };
+}
 
 router.get(
   '/mine',
@@ -81,6 +121,43 @@ async function createCheckout(req: any, res: any) {
     }
   }
 
+  // Acquire a short-lived per-payment lock so concurrent requests cannot create
+  // two separate Stripe Checkout Sessions for the same booking.
+  const locked = await Payment.findOneAndUpdate(
+    {
+      _id: payment._id,
+      payment_status: { $nin: ['successful', 'refunded'] },
+      $or: [{ checkout_lock_expires_at: null }, { checkout_lock_expires_at: { $lt: Date.now() } }],
+    },
+    { $set: { checkout_lock_expires_at: Date.now() + 20_000 } },
+    { new: true }
+  );
+  if (!locked) {
+    // Another request is creating the session: wait briefly and reuse its result.
+    for (let i = 0; i < 16; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      const latest: any = await Payment.findById(payment._id);
+      if (latest?.stripe_session_id) {
+        try {
+          const existing = await stripe.checkout.sessions.retrieve(latest.stripe_session_id);
+          if (existing.status === 'open' && existing.url) {
+            return res.json({
+              sessionId: existing.id,
+              url: existing.url,
+              payment_id: String(payment._id),
+              booking_id: String(booking._id),
+              amount_pence: booking.amount_pence,
+              currency: booking.currency || 'GBP',
+            });
+          }
+        } catch {}
+      }
+      if (latest && !latest.checkout_lock_expires_at) break;
+    }
+    return res.status(409).json({ message: 'Checkout is already being started; please retry' });
+  }
+
+  try {
   // Amount and currency come exclusively from the DB (derived from the package price).
   const amount = Number(booking.amount_pence);
   if (!Number.isInteger(amount) || amount < 100 || amount > 99_999_999) {
@@ -91,63 +168,130 @@ async function createCheckout(req: any, res: any) {
     return res.status(400).json({ message: 'Unsupported payment currency' });
   }
 
+  // Re-check booking status and atomically reserve a unique checkout attempt
+  // so concurrent requests share one Stripe idempotency key and one live session.
+  const currentBooking = await Booking.findById(booking._id);
+  if (
+    !currentBooking ||
+    UNPAYABLE_BOOKING_STATUSES.includes(String(currentBooking.booking_status)) ||
+    currentBooking.booking_status === 'completed'
+  ) {
+    return res.status(400).json({ message: 'This booking can no longer be paid for' });
+  }
+  const reservedPayment = await Payment.findOneAndUpdate(
+    { _id: payment._id, payment_status: { $nin: ['successful', 'refunded'] } },
+    { $inc: { checkout_attempt: 1 }, $set: { payment_status: 'pending' } },
+    { new: true }
+  );
+  if (!reservedPayment) {
+    return res.status(409).json({ message: 'This payment has already been settled' });
+  }
+  const attempt = Number(reservedPayment.checkout_attempt);
+
   const customer = await Customer.findById(req.user!.id);
   const frontendUrl = getFrontendUrl();
-  const attempt = (Number(payment.checkout_attempt) || 0) + 1;
   const packageName = (booking as any).packages?.name || 'Photoshoot booking';
 
-  const session = await stripe.checkout.sessions.create(
-    {
-      mode: 'payment',
-      // Stripe automatically presents payment methods enabled for the account & currency.
-      line_items: [
-        {
-          quantity: 1,
-          price_data: {
-            currency,
-            unit_amount: amount,
-            product_data: {
-              name: `${packageName} — BookMyShoot`,
-              description: `Booking ${booking.booking_reference} on ${booking.booking_date}`,
-            },
+  const stripeCustomerId = await getOrCreateStripeCustomer(stripe, customer);
+
+  // Existing card checkout params — preserved unchanged.
+  const cardParams: any = {
+    mode: 'payment',
+    line_items: [
+      {
+        quantity: 1,
+        price_data: {
+          currency,
+          unit_amount: amount,
+          product_data: {
+            name: `${packageName} — BookMyShoot`,
+            description: `Booking ${booking.booking_reference} on ${booking.booking_date}`,
           },
         },
-      ],
-      customer_email: customer?.email || req.user!.email,
-      client_reference_id: String(booking._id),
+      },
+    ],
+    customer_email: customer?.email || req.user!.email,
+    client_reference_id: String(booking._id),
+    metadata: {
+      booking_id: String(booking._id),
+      payment_id: String(payment._id),
+      booking_reference: booking.booking_reference,
+      customer_id: String(booking.customer_id),
+    },
+    payment_intent_data: {
+      description: `BookMyShoot ${booking.booking_reference}`,
       metadata: {
         booking_id: String(booking._id),
         payment_id: String(payment._id),
         booking_reference: booking.booking_reference,
         customer_id: String(booking.customer_id),
       },
-      payment_intent_data: {
-        description: `BookMyShoot ${booking.booking_reference}`,
-        metadata: {
-          booking_id: String(booking._id),
-          payment_id: String(payment._id),
-          booking_reference: booking.booking_reference,
-          customer_id: String(booking.customer_id),
+    },
+    success_url: `${frontendUrl}/dashboard/bookings?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: `${frontendUrl}/dashboard/bookings?payment=cancelled&booking_id=${booking._id}`,
+  };
+
+  let session;
+  if (stripeCustomerId) {
+    // Add UK Bank Transfer (Stripe customer_balance / gb_bank_transfer) alongside card.
+    // Stripe API 2026-09-30+ uses allowed_payment_method_types instead of payment_method_types.
+    const bankParams: any = {
+      ...cardParams,
+      customer: stripeCustomerId,
+      customer_email: undefined,
+      allowed_payment_method_types: ['card', 'customer_balance'],
+      payment_method_options: {
+        customer_balance: {
+          funding_type: 'bank_transfer',
+          bank_transfer: { type: 'gb_bank_transfer' },
         },
       },
-      success_url: `${frontendUrl}/dashboard/bookings?payment=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${frontendUrl}/dashboard/bookings?payment=cancelled&booking_id=${booking._id}`,
-    },
-    // Stable idempotency key per checkout attempt for safe retries.
-    { idempotencyKey: `checkout-${String(payment._id)}-v${attempt}` }
-  );
+    };
+    try {
+      session = await stripe.checkout.sessions.create(bankParams, {
+        // Stable idempotency key per checkout attempt for safe retries.
+        idempotencyKey: `checkout-${String(payment._id)}-v${attempt}`,
+      });
+    } catch (err: any) {
+      // Safety fallback: never break existing card payments if bank transfer is unavailable.
+      console.warn('UK bank transfer unavailable for this Stripe account/config; falling back to card-only checkout.', err?.raw?.message || err?.message || err);
+    }
+  }
 
-  await Payment.updateOne(
-    { _id: payment._id, payment_status: 'pending' },
+  if (!session) {
+    try {
+      session = await stripe.checkout.sessions.create(cardParams, {
+        idempotencyKey: `checkout-${String(payment._id)}-v${attempt}-card`,
+      });
+    } catch (err: any) {
+      const msg = String(err?.raw?.message || err?.message || '');
+      console.error('Stripe checkout session creation failed:', err);
+      return res.status(502).json({ message: `Could not start secure payment: ${msg || 'Stripe could not start checkout'}` });
+    }
+  }
+
+  const saved = await Payment.updateOne(
+    {
+      _id: payment._id,
+      checkout_attempt: attempt,
+      payment_status: { $nin: ['successful', 'refunded'] },
+    },
     {
       $set: {
+        payment_status: 'pending',
         stripe_session_id: session.id,
         provider_reference: session.id,
-        checkout_attempt: attempt,
         failure_reason: null,
       },
     }
   );
+  if (!saved.matchedCount) {
+    // Payment settled or changed while checkout was being created: expire the unused session.
+    try {
+      await stripe.checkout.sessions.expire(session.id);
+    } catch {}
+    return res.status(409).json({ message: 'Payment state changed; please refresh' });
+  }
 
   res.json({
     sessionId: session.id,
@@ -157,6 +301,9 @@ async function createCheckout(req: any, res: any) {
     amount_pence: amount,
     currency: booking.currency || 'GBP',
   });
+  } finally {
+    await Payment.updateOne({ _id: payment._id }, { $set: { checkout_lock_expires_at: null } });
+  }
 }
 
 router.post('/checkout', requireAuth, asyncHandler(createCheckout));
@@ -174,7 +321,15 @@ router.post(
     }
 
     const stripe = getStripe();
-    const session = await stripe.checkout.sessions.retrieve(sessionId);
+    let session;
+    try {
+      session = await stripe.checkout.sessions.retrieve(sessionId, { expand: ['payment_intent'] });
+    } catch (err: any) {
+      if (err?.statusCode === 404 || err?.code === 'resource_missing') {
+        return res.status(400).json({ message: 'Stripe checkout session was not found' });
+      }
+      throw err;
+    }
     const bookingId = session.metadata?.booking_id || session.client_reference_id;
     if (!bookingId || !Types.ObjectId.isValid(bookingId)) {
       return res.status(400).json({ message: 'Checkout session is not linked to a booking' });
@@ -182,15 +337,49 @@ router.post(
 
     const payment = await Payment.findOne({ booking_id: bookingId, customer_id: req.user!.id });
     if (!payment) return res.status(404).json({ message: 'Payment not found' });
+    if (payment.stripe_session_id && payment.stripe_session_id !== session.id) {
+      return res.status(409).json({ message: 'This session is not the active checkout for the booking', paid: false });
+    }
+    if (payment.payment_status === 'refunded') {
+      return res.status(409).json({ message: 'This payment has been refunded', paid: false, reason: 'refunded' });
+    }
+
+    // A signed Stripe webhook may already have fulfilled this payment.
+    if (payment.payment_status === 'successful') {
+      const bookingDoc = await Booking.findById(payment.booking_id);
+      return res.json({ paid: true, booking: bookingDoc?.toJSON?.() ?? bookingDoc, payment: payment.toJSON() });
+    }
 
     if (session.payment_status !== 'paid') {
       if (session.status === 'expired') {
         await markPaymentFailed({ bookingId, sessionId: session.id, reason: 'Checkout session expired' });
       }
+      // UK Bank Transfer is asynchronous: Checkout completes with payment_status 'unpaid'
+      // and the PaymentIntent carries Stripe's bank details and payment reference.
+      const intent: any =
+        typeof session.payment_intent === 'object' ? session.payment_intent : null;
+      const bankInstructions = intent?.next_action?.display_bank_transfer_instructions
+        ? pickBankTransferInstructions(intent.next_action.display_bank_transfer_instructions)
+        : null;
+      if (bankInstructions) {
+        await Payment.updateOne(
+          { _id: payment._id, payment_status: 'pending' },
+          {
+            $set: {
+              method: 'uk_bank_transfer',
+              ...(intent?.id ? { stripe_payment_intent: intent.id } : {}),
+            },
+          }
+        );
+      }
       return res.json({
         paid: false,
         status: session.status,
         payment_status: String(payment.payment_status),
+        bank_transfer_pending: Boolean(bankInstructions),
+        booking_reference: (await Booking.findById(bookingId).lean())?.booking_reference ?? null,
+        payment_id: String(payment._id),
+        bank_transfer_instructions: bankInstructions,
       });
     }
 
@@ -207,12 +396,22 @@ router.post(
       expectedCustomerId: req.user!.id,
     });
 
-    if (!result.fulfilled && !['already_recorded'].includes(result.reason || '')) {
-      return res.status(400).json({ message: `Payment verification failed (${result.reason})` });
-    }
-
     const finalBooking = result.booking ?? (await Booking.findById(payment.booking_id));
     const finalPayment = result.payment ?? (await Payment.findById(payment._id));
+
+    if (!result.fulfilled && !['already_recorded'].includes(result.reason || '')) {
+      return res.status(409).json({
+        paid: false,
+        reason: result.reason,
+        message:
+          result.reason === 'booking_unpayable'
+            ? 'This booking is no longer payable. If you were charged, a refund will be issued automatically.'
+            : `Payment verification failed (${result.reason})`,
+        booking: finalBooking?.toJSON?.() ?? finalBooking,
+        payment: finalPayment?.toJSON?.() ?? finalPayment,
+      });
+    }
+
     res.json({ paid: true, booking: finalBooking?.toJSON?.() ?? finalBooking, payment: finalPayment?.toJSON?.() ?? finalPayment });
   })
 );
@@ -229,6 +428,75 @@ router.get(
     if (!booking) return res.status(404).json({ message: 'Booking not found' });
     const payment = await Payment.findOne({ booking_id: booking._id });
     res.json({ booking: booking.toJSON(), payment: payment?.toJSON() ?? null });
+  })
+);
+
+/** Return Stripe-hosted bank transfer instructions for a pending bank transfer payment (owner-scoped). */
+router.get(
+  '/:paymentId/bank-instructions',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    if (!Types.ObjectId.isValid(req.params.paymentId)) {
+      return res.status(400).json({ message: 'Invalid payment_id' });
+    }
+    const payment = await Payment.findOne({ _id: req.params.paymentId, customer_id: req.user!.id });
+    if (!payment) return res.status(404).json({ message: 'Payment not found' });
+    if (payment.payment_status === 'successful' || payment.payment_status === 'refunded') {
+      return res.json({ available: false, reason: 'already_paid', payment: payment.toJSON() });
+    }
+
+    // Only bank-transfer/pending payments can have display instructions.
+    const sessionId = payment.stripe_session_id;
+    const intentId = payment.stripe_payment_intent || (String(payment.provider_reference || '').startsWith('pi_') ? String(payment.provider_reference) : null);
+    if (!sessionId && !intentId) {
+      return res.json({ available: false, reason: 'no_stripe_reference', payment: payment.toJSON() });
+    }
+
+    const stripe = getStripe();
+    let instructions: any = null;
+    let sessionStatus: string | null = null;
+    let hostedUrl: string | null = null;
+
+    if (sessionId) {
+      try {
+        const session = await stripe.checkout.sessions.retrieve(sessionId, { expand: ['payment_intent'] });
+        sessionStatus = session.status;
+        hostedUrl = session.url || null;
+        const pi: any = typeof session.payment_intent === 'object' ? session.payment_intent : null;
+        instructions = pi?.next_action?.display_bank_transfer_instructions || null;
+        // If paid, report clearly.
+        if (session.payment_status === 'paid') {
+          return res.json({ available: false, reason: 'already_paid', payment: payment.toJSON() });
+        }
+      } catch (err) {
+        console.error('Could not retrieve checkout session for bank instructions:', err);
+      }
+    }
+
+    if (!instructions && intentId) {
+      try {
+        const pi: any = await stripe.paymentIntents.retrieve(intentId);
+        instructions = pi?.next_action?.display_bank_transfer_instructions || null;
+      } catch (err) {
+        console.error('Could not retrieve payment intent for bank instructions:', err);
+      }
+    }
+
+    if (!instructions) {
+      return res.json({ available: false, reason: 'instructions_not_available', session_status: sessionStatus, hosted_url: hostedUrl, payment: payment.toJSON() });
+    }
+
+    if (payment.payment_status === 'pending') {
+      await Payment.updateOne({ _id: payment._id, payment_status: 'pending' }, { $set: { method: 'uk_bank_transfer' } });
+    }
+
+    res.json({
+      available: true,
+      session_status: sessionStatus,
+      hosted_url: hostedUrl,
+      instructions: pickBankTransferInstructions(instructions),
+      payment: (await Payment.findById(payment._id))?.toJSON() ?? payment.toJSON(),
+    });
   })
 );
 

@@ -67,7 +67,7 @@ export async function fulfillPaidPayment(input: FulfillPaymentInput): Promise<Fu
     return { fulfilled: false, reason: 'currency_mismatch' };
   }
 
-  // Atomic guard: only one concurrent webhook / verify call can transition pending -> successful.
+  // Atomic guard: only one concurrent webhook / verify call can transition pending/failed -> successful.
   const settledPayment = await Payment.findOneAndUpdate(
     {
       _id: payment._id,
@@ -96,46 +96,84 @@ export async function fulfillPaidPayment(input: FulfillPaymentInput): Promise<Fu
     };
   }
 
-  // If the customer cancelled while checkout was in flight, refund automatically rather than confirming.
-  if (UNPAYABLE_BOOKING_STATUSES.includes(String(booking.booking_status))) {
-    if (settledPayment.stripe_payment_intent) {
-      try {
-        await getStripe().refunds.create(
-          { payment_intent: settledPayment.stripe_payment_intent, reason: 'requested_by_customer' },
-          { idempotencyKey: `auto-refund-${settledPayment._id.toString()}` }
-        );
-      } catch (err) {
-        console.error('Automatic refund after late payment failed:', err);
-      }
-    }
-    await Payment.updateOne(
-      { _id: settledPayment._id },
-      { $set: { payment_status: 'refunded', refunded_at: new Date() } }
-    );
+  // Re-read booking after settling payment to avoid a race with cancellation.
+  const currentBooking = await Booking.findById(payment.booking_id);
+  if (!currentBooking) {
+    return { fulfilled: false, reason: 'not_found', payment: settledPayment };
+  }
+
+  // If the booking became unpayable while checkout was in flight, auto-refund instead of confirming.
+  if (UNPAYABLE_BOOKING_STATUSES.includes(String(currentBooking.booking_status))) {
+    await autoRefundSettledPayment(settledPayment);
     return {
       fulfilled: false,
       reason: 'booking_unpayable',
       payment: await Payment.findById(settledPayment._id),
-      booking: await Booking.findById(booking._id),
+      booking: await Booking.findById(currentBooking._id),
     };
   }
 
   const confirmedBooking = await Booking.findOneAndUpdate(
-    { _id: booking._id, booking_status: { $nin: UNPAYABLE_BOOKING_STATUSES } },
+    { _id: currentBooking._id, booking_status: { $nin: UNPAYABLE_BOOKING_STATUSES } },
     { $set: { booking_status: 'confirmed', payment_status: 'paid' } },
     { new: true }
   ).populate('packages');
 
+  if (!confirmedBooking) {
+    // Booking became unpayable between re-read and confirm; refund the settled payment too.
+    await autoRefundSettledPayment(settledPayment);
+    return {
+      fulfilled: false,
+      reason: 'booking_unpayable',
+      payment: await Payment.findById(settledPayment._id),
+      booking: await Booking.findById(currentBooking._id),
+    };
+  }
+
   await Notification.create({
     customer_id: String(payment.customer_id),
     title: 'Payment received — booking confirmed',
-    body: `Your payment for booking ${booking.booking_reference} was received. Your photoshoot is confirmed.`,
+    body: `Your payment for booking ${currentBooking.booking_reference} was received. Your photoshoot is confirmed.`,
     type: 'success',
     is_read: false,
     link: '/dashboard/bookings',
   });
 
   return { fulfilled: true, payment: settledPayment, booking: confirmedBooking };
+}
+
+/** Auto-refund a payment settled for a booking that became unpayable (idempotent). */
+async function autoRefundSettledPayment(settledPayment: any): Promise<void> {
+  const intent =
+    settledPayment.stripe_payment_intent ||
+    (String(settledPayment.provider_reference || '').startsWith('pi_')
+      ? String(settledPayment.provider_reference)
+      : null);
+  if (intent) {
+    try {
+      // Same idempotency key as manual/customer refunds prevents double refunds.
+      await refundStripePayment(settledPayment);
+      await Payment.updateOne(
+        { _id: settledPayment._id, payment_status: 'successful' },
+        { $set: { payment_status: 'refunded', refunded_at: new Date() } }
+      );
+    } catch (err) {
+      // Never mark refunded unless Stripe actually refunded. Leave as successful for manual resolution.
+      console.error('Automatic refund after late payment failed:', err);
+      await Payment.updateOne(
+        { _id: settledPayment._id },
+        { $set: { failure_reason: 'Paid after booking became unpayable; automatic Stripe refund failed and needs manual review' } }
+      );
+    }
+  } else {
+    console.error('Late successful payment has no PaymentIntent; manual refund required', {
+      paymentId: String(settledPayment._id),
+    });
+    await Payment.updateOne(
+      { _id: settledPayment._id },
+      { $set: { failure_reason: 'Paid after booking became unpayable; no PaymentIntent available for automatic refund' } }
+    );
+  }
 }
 
 export async function markPaymentFailed(input: {
@@ -158,7 +196,8 @@ export async function markPaymentFailed(input: {
         payment_status: 'failed',
         failure_reason: input.reason ?? 'Payment was not completed',
         stripe_session_id: null,
-        checkout_attempt: 0,
+        // Keep checkout_attempt monotonically increasing so retries use a fresh
+        // Stripe idempotency key instead of replaying an expired session.
       },
     },
     { new: true }
@@ -171,13 +210,15 @@ export async function markPaymentFailed(input: {
   );
 }
 
-/** Issue a real Stripe refund for a successful payment (idempotent). */
+/**
+ * Issue a real Stripe refund for a successful payment (idempotent).
+ * Throws if Stripe cannot refund so callers never record a false DB-only refund.
+ */
 export async function refundStripePayment(payment: any): Promise<void> {
   if (payment.payment_status !== 'successful') return;
   const intent = payment.stripe_payment_intent || (String(payment.provider_reference || '').startsWith('pi_') ? payment.provider_reference : null);
   if (!intent) {
-    console.warn('No Stripe PaymentIntent on payment; recording DB-only refund', { paymentId: payment.id });
-    return;
+    throw new Error(`No Stripe PaymentIntent available to refund payment ${payment.id}`);
   }
   await getStripe().refunds.create(
     { payment_intent: intent },

@@ -53,6 +53,16 @@ router.patch('/bookings/:id', asyncHandler(async (req, res) => {
   const allowed = ['booking_status', 'payment_status', 'booking_date', 'start_time', 'end_time', 'internal_notes', 'location'] as const;
   const patch: Record<string, unknown> = {};
   for (const k of allowed) if (req.body?.[k] !== undefined) patch[k] = req.body[k];
+
+  const allowedBookingStatuses = ['pending', 'awaiting_payment', 'confirmed', 'completed', 'cancelled', 'rejected', 'refunded'];
+  const allowedPaymentStatuses = ['unpaid', 'paid', 'refunded', 'failed'];
+  if (patch.booking_status !== undefined && !allowedBookingStatuses.includes(String(patch.booking_status))) {
+    return res.status(400).json({ message: 'Invalid booking_status' });
+  }
+  if (patch.payment_status !== undefined && !allowedPaymentStatuses.includes(String(patch.payment_status))) {
+    return res.status(400).json({ message: 'Invalid payment_status' });
+  }
+
   const item = await Booking.findByIdAndUpdate(req.params.id, patch, { new: true }).populate('packages').populate('customers');
   if (!item) return res.status(404).json({ message: 'Booking not found' });
   res.json(item);

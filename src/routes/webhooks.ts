@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import type Stripe from 'stripe';
 import { getStripe, getStripeWebhookSecret } from '../config/stripe';
+import { WebhookEvent } from '../models/WebhookEvent';
 import { fulfillPaidPayment, markPaymentFailed } from '../utils/paymentService';
 
 /**
@@ -23,8 +24,25 @@ export async function handleStripeWebhook(req: Request, res: Response) {
       getStripeWebhookSecret()
     );
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    // Fail closed, but distinguish configuration errors so they can be fixed quickly.
+    if (message.includes('STRIPE_WEBHOOK_SECRET')) {
+      console.error('Stripe webhook is misconfigured:', message);
+      return res.status(500).json({ message: 'Stripe webhook is not configured on the server' });
+    }
     console.error('Stripe webhook signature verification failed:', err);
     return res.status(400).json({ message: 'Invalid webhook signature' });
+  }
+
+  // Atomically claim the event ID so duplicate deliveries / replays never run twice.
+  try {
+    await WebhookEvent.create({ event_id: event.id, type: event.type });
+  } catch (err: any) {
+    if (err?.code === 11000) {
+      return res.json({ received: true, duplicate: true });
+    }
+    console.error('Could not record Stripe webhook event:', err);
+    return res.status(500).json({ message: 'Webhook handler failed' });
   }
 
   try {
@@ -33,7 +51,7 @@ export async function handleStripeWebhook(req: Request, res: Response) {
       case 'checkout.session.async_payment_succeeded': {
         const session = event.data.object as Stripe.Checkout.Session;
         if (session.payment_status === 'paid') {
-          await fulfillPaidPayment({
+          const result = await fulfillPaidPayment({
             sessionId: session.id,
             paymentIntentId:
               typeof session.payment_intent === 'string'
@@ -44,6 +62,12 @@ export async function handleStripeWebhook(req: Request, res: Response) {
             amountPence: session.amount_total,
             currency: session.currency,
           });
+          // Let Stripe retry transient/ambiguous fulfillment failures.
+          if (result.fulfilled === false && ['amount_mismatch', 'currency_mismatch', 'booking_unpayable'].includes(result.reason || '')) {
+            console.error('Webhook fulfillment needs retry:', event.id, result.reason);
+            await WebhookEvent.deleteOne({ event_id: event.id });
+            return res.status(500).json({ message: 'Webhook fulfillment failed; will retry' });
+          }
         }
         break;
       }
@@ -60,6 +84,26 @@ export async function handleStripeWebhook(req: Request, res: Response) {
         });
         break;
       }
+      case 'payment_intent.succeeded': {
+        // Extra safety net for asynchronous methods (e.g. UK Bank Transfer).
+        // fulfillPaidPayment is fully idempotent if checkout.session.async_payment_succeeded also fires.
+        const intent = event.data.object as Stripe.PaymentIntent;
+        if (intent.status === 'succeeded') {
+          const result = await fulfillPaidPayment({
+            paymentIntentId: intent.id,
+            bookingId: intent.metadata?.booking_id || null,
+            paymentId: intent.metadata?.payment_id || null,
+            amountPence: intent.amount_received,
+            currency: intent.currency,
+          });
+          if (result.fulfilled === false && ['amount_mismatch', 'currency_mismatch', 'booking_unpayable'].includes(result.reason || '')) {
+            console.error('Webhook fulfillment needs retry:', event.id, result.reason);
+            await WebhookEvent.deleteOne({ event_id: event.id });
+            return res.status(500).json({ message: 'Webhook fulfillment failed; will retry' });
+          }
+        }
+        break;
+      }
       case 'payment_intent.payment_failed': {
         const intent = event.data.object as Stripe.PaymentIntent;
         await markPaymentFailed({
@@ -74,6 +118,8 @@ export async function handleStripeWebhook(req: Request, res: Response) {
     }
     res.json({ received: true });
   } catch (err) {
+    // Allow Stripe to retry if processing failed.
+    await WebhookEvent.deleteOne({ event_id: event.id }).catch(() => {});
     console.error('Error handling Stripe webhook', event.type, err);
     // 500 tells Stripe to retry delivery.
     res.status(500).json({ message: 'Webhook handler failed' });

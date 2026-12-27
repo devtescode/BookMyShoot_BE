@@ -9,6 +9,7 @@ const customerSchema = new Schema(
     phone: { type: String, default: null },
     avatar_url: { type: String, default: null },
     avatar_public_id: { type: String, default: null },
+    stripe_customer_id: { type: String, default: null },
     account_status: { type: String, enum: ['active', 'suspended'], default: 'active' },
   },
   {
@@ -25,6 +26,8 @@ const customerSchema = new Schema(
     },
   }
 );
+
+customerSchema.index({ stripe_customer_id: 1 }, { sparse: true, unique: true });
 
 export type CustomerDoc = InferSchemaType<typeof customerSchema> & { _id: mongoose.Types.ObjectId };
 export const Customer = mongoose.model('Customer', customerSchema);

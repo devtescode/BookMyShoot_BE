@@ -40,12 +40,14 @@ The Stripe secret key is **server-side only** and is read from `STRIPE_SECRET_KE
    - `checkout.session.async_payment_succeeded`
    - `checkout.session.async_payment_failed`
    - `checkout.session.expired`
+   - `payment_intent.succeeded`
    - `payment_intent.payment_failed`
 3. Payment flow:
    - `POST /api/bookings` creates an `awaiting_payment` booking and a single `pending` Payment row using the package's server-side price.
-   - `POST /api/payments/checkout` creates or reuses a Stripe Checkout Session (`{ booking_id }`) and returns `{ url, sessionId }`.
-   - `POST /api/payments/verify` (`{ session_id }`) verifies the session with Stripe and confirms the booking idempotently.
+   - `POST /api/payments/checkout` creates or reuses a Stripe Checkout Session (`{ booking_id }`) and returns `{ url, sessionId }`. Checkout offers **Card** and **UK Bank Transfer** (Stripe `customer_balance` with `gb_bank_transfer`, GBP only), with a card-only fallback if bank transfer is unavailable on the Stripe account.
+   - `POST /api/payments/verify` (`{ session_id }`) verifies the session with Stripe and confirms the booking idempotently. For pending UK Bank Transfers it returns Stripe's bank details and payment reference so they can be displayed to the customer.
    - `GET /api/payments/booking/:bookingId` returns current booking/payment status.
+   - `GET /api/payments/:paymentId/bank-instructions` returns Stripe's bank details/payment instructions for a pending bank transfer payment (owner-scoped). Bank transfers are asynchronous: the booking is confirmed only when Stripe reports the funds received via webhook.
    - Webhook events fulfill payments idempotently via atomic database updates; cancelled bookings with in-flight payments are automatically refunded.
    - `POST /api/admin/payments/:id/refund` issues a real Stripe refund before marking the payment and booking refunded.
 
