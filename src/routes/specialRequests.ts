@@ -182,14 +182,7 @@ router.post(
       status: 'sent',
     });
 
-    // Notify admin
-    await AdminNotification.create({
-      title: 'New message on a special request',
-      body: `${item.shoot_type}: ${message.slice(0, 120)}${message.length > 120 ? '…' : ''}`,
-      type: 'info',
-      link: `/admin/dashboard/special-requests?request=${String(item._id)}`,
-      metadata: { special_request_id: String(item._id), message_id: String(doc._id) },
-    });
+    // Special-request chat is handled in the request conversation UI (no duplicate general admin notification).
 
     res.status(201).json(doc.toJSON());
   })

@@ -398,6 +398,8 @@ router.post(
 
     const finalBooking = result.booking ?? (await Booking.findById(payment.booking_id));
     const finalPayment = result.payment ?? (await Payment.findById(payment._id));
+    const safeBooking = finalBooking?.toJSON?.() ?? finalBooking;
+    if (safeBooking && typeof safeBooking === 'object') delete (safeBooking as any).internal_notes;
 
     if (!result.fulfilled && !['already_recorded'].includes(result.reason || '')) {
       return res.status(409).json({
@@ -407,12 +409,12 @@ router.post(
           result.reason === 'booking_unpayable'
             ? 'This booking is no longer payable. If you were charged, a refund will be issued automatically.'
             : `Payment verification failed (${result.reason})`,
-        booking: finalBooking?.toJSON?.() ?? finalBooking,
+        booking: safeBooking,
         payment: finalPayment?.toJSON?.() ?? finalPayment,
       });
     }
 
-    res.json({ paid: true, booking: finalBooking?.toJSON?.() ?? finalBooking, payment: finalPayment?.toJSON?.() ?? finalPayment });
+    res.json({ paid: true, booking: safeBooking, payment: finalPayment?.toJSON?.() ?? finalPayment });
   })
 );
 
@@ -476,6 +478,9 @@ router.get(
     if (!instructions && intentId) {
       try {
         const pi: any = await stripe.paymentIntents.retrieve(intentId);
+        if (pi?.status === 'succeeded') {
+          return res.json({ available: false, reason: 'already_paid', payment: payment.toJSON() });
+        }
         instructions = pi?.next_action?.display_bank_transfer_instructions || null;
       } catch (err) {
         console.error('Could not retrieve payment intent for bank instructions:', err);

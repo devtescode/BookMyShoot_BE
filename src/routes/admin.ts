@@ -620,9 +620,14 @@ router.get('/messages/unread-summary', asyncHandler(async (_req, res) => {
   res.json({ total, byRequest });
 }));
 
-// Admin inbox notifications (message/system alerts for admin)
+// Admin inbox notifications (general alerts for admin; excludes special-request chat duplicates)
 router.get('/message-notifications', asyncHandler(async (_req, res) => {
-  const items = await AdminNotification.find().sort({ created_at: -1 }).limit(100);
+  const items = await AdminNotification.find({
+    $and: [
+      { $or: [{ 'metadata.special_request_id': { $exists: false } }, { 'metadata.special_request_id': null }] },
+      { title: { $ne: 'New message on a special request' } },
+    ],
+  }).sort({ created_at: -1 }).limit(200);
   res.json(items);
 }));
 

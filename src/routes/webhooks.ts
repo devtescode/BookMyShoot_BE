@@ -62,11 +62,13 @@ export async function handleStripeWebhook(req: Request, res: Response) {
             amountPence: session.amount_total,
             currency: session.currency,
           });
-          // Let Stripe retry transient/ambiguous fulfillment failures.
-          if (result.fulfilled === false && ['amount_mismatch', 'currency_mismatch', 'booking_unpayable'].includes(result.reason || '')) {
-            console.error('Webhook fulfillment needs retry:', event.id, result.reason);
-            await WebhookEvent.deleteOne({ event_id: event.id });
-            return res.status(500).json({ message: 'Webhook fulfillment failed; will retry' });
+          // Deterministic mismatches won't be fixed by retry; log and ack to avoid noisy retries.
+          if (result.fulfilled === false && ['amount_mismatch', 'currency_mismatch', 'ownership_mismatch'].includes(result.reason || '')) {
+            console.error('Webhook fulfillment rejected (deterministic):', event.id, result.reason);
+          }
+          // booking_unpayable: auto-refund was attempted; ack (idempotent) to avoid duplicate retries.
+          if (result.fulfilled === false && result.reason === 'booking_unpayable') {
+            console.warn('Webhook payment settled but booking unpayable (auto-refund attempted):', event.id);
           }
         }
         break;
@@ -96,10 +98,11 @@ export async function handleStripeWebhook(req: Request, res: Response) {
             amountPence: intent.amount_received,
             currency: intent.currency,
           });
-          if (result.fulfilled === false && ['amount_mismatch', 'currency_mismatch', 'booking_unpayable'].includes(result.reason || '')) {
-            console.error('Webhook fulfillment needs retry:', event.id, result.reason);
-            await WebhookEvent.deleteOne({ event_id: event.id });
-            return res.status(500).json({ message: 'Webhook fulfillment failed; will retry' });
+          if (result.fulfilled === false && ['amount_mismatch', 'currency_mismatch', 'ownership_mismatch'].includes(result.reason || '')) {
+            console.error('Webhook fulfillment rejected (deterministic):', event.id, result.reason);
+          }
+          if (result.fulfilled === false && result.reason === 'booking_unpayable') {
+            console.warn('Webhook payment settled but booking unpayable (auto-refund attempted):', event.id);
           }
         }
         break;

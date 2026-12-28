@@ -88,10 +88,29 @@ export async function fulfillPaidPayment(input: FulfillPaymentInput): Promise<Fu
   );
 
   if (!settledPayment) {
+    const existingPayment = await Payment.findById(payment._id);
+    // Self-heal: if payment was settled but booking confirmation/notification was interrupted.
+    if (existingPayment?.payment_status === 'successful') {
+      const existingBooking = await Booking.findById(payment.booking_id).populate('packages');
+      if (existingBooking && UNPAYABLE_BOOKING_STATUSES.includes(String(existingBooking.booking_status))) {
+        await autoRefundSettledPayment(existingPayment);
+      } else if (existingBooking && String(existingBooking.payment_status) !== 'paid') {
+        await Booking.updateOne(
+          { _id: existingBooking._id, booking_status: { $nin: UNPAYABLE_BOOKING_STATUSES } },
+          { $set: { booking_status: 'confirmed', payment_status: 'paid' } }
+        );
+      }
+      return {
+        fulfilled: false,
+        reason: 'already_recorded',
+        payment: await Payment.findById(payment._id),
+        booking: await Booking.findById(payment.booking_id).populate('packages'),
+      };
+    }
     return {
       fulfilled: false,
       reason: 'already_recorded',
-      payment: await Payment.findById(payment._id),
+      payment: existingPayment,
       booking: await Booking.findById(booking._id),
     };
   }
