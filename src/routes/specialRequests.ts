@@ -7,6 +7,7 @@ import { SpecialRequest } from '../models/SpecialRequest';
 import { SpecialRequestMessage } from '../models/SpecialRequestMessage';
 import { Notification } from '../models/Notification';
 import { AdminNotification } from '../models/AdminNotification';
+import { emitToRequest, emitToCustomer, emitToAdmins } from '../socket';
 import { deleteCloudinaryImage, uploadImageBuffer } from '../utils/cloudinary';
 
 const router = Router();
@@ -54,6 +55,18 @@ router.post(
       budget_note: budget_note ? String(budget_note).trim() : null,
       status: 'pending',
     });
+
+    // General admin alert for a new request (not a chat message)
+    try {
+      await AdminNotification.create({
+        title: 'New special request submitted',
+        body: `Shoot type: ${item.shoot_type}`,
+        type: 'info',
+        is_read: false,
+        link: `/admin/dashboard/special-requests?request=${String(item._id)}`,
+      });
+      emitToAdmins('admin:notifications:changed', { type: 'created' });
+    } catch { /* non-blocking */ }
 
     res.status(201).json(item.toJSON());
   })
@@ -152,10 +165,14 @@ router.get(
     if (!item) return res.status(404).json({ message: 'Special request not found' });
 
     // Mark admin messages as delivered when customer fetches the conversation
-    await SpecialRequestMessage.updateMany(
+    const deliveredRes = await SpecialRequestMessage.updateMany(
       { special_request_id: item._id, sender_role: 'admin', status: 'sent' },
       { $set: { status: 'delivered', delivered_at: new Date() } }
     );
+    if ((deliveredRes.modifiedCount ?? 0) > 0) {
+      emitToRequest(String(item._id), 'special-request:message:read', { requestId: String(item._id), deliveredOnly: true });
+      emitToAdmins('special-request:message:read', { requestId: String(item._id), deliveredOnly: true });
+    }
 
     const messages = await SpecialRequestMessage.find({ special_request_id: item._id }).sort({ created_at: 1 });
     res.json(messages);
@@ -182,7 +199,11 @@ router.post(
       status: 'sent',
     });
 
-    // Special-request chat is handled in the request conversation UI (no duplicate general admin notification).
+    // Special-request chat stays inside the conversation (no general admin notification duplicates)
+    const payload = { requestId: String(item._id), message: doc.toJSON() };
+    emitToRequest(String(item._id), 'special-request:message:new', payload);
+    emitToCustomer(String(item.customer_id), 'special-request:message:new', payload);
+    emitToAdmins('special-request:message:new', payload);
 
     res.status(201).json(doc.toJSON());
   })
@@ -200,6 +221,11 @@ router.post(
       { special_request_id: item._id, sender_role: 'admin', status: { $ne: 'read' } },
       { $set: { status: 'read', read_at: now, delivered_at: now } }
     );
+
+    const readPayload = { requestId: String(item._id), readBy: 'customer', readAt: now.toISOString() };
+    emitToRequest(String(item._id), 'special-request:message:read', readPayload);
+    emitToAdmins('special-request:message:read', readPayload);
+    emitToCustomer(String(item.customer_id), 'special-request:message:read', readPayload);
 
     res.json({ ok: true, updated: result.modifiedCount ?? 0 });
   })

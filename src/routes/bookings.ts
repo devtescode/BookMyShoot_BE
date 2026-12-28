@@ -5,6 +5,8 @@ import { Payment } from '../models/Payment';
 import { Package } from '../models/Package';
 import { asyncHandler } from '../utils/asyncHandler';
 import { requireAuth } from '../middleware/auth';
+import { AdminNotification } from '../models/AdminNotification';
+import { emitToAdmins } from '../socket';
 import { getStripe } from '../config/stripe';
 import { refundStripePayment, UNPAYABLE_BOOKING_STATUSES } from '../utils/paymentService';
 
@@ -124,6 +126,17 @@ router.post(
       payment_status: 'pending',
       provider: 'stripe',
     });
+
+    try {
+      await AdminNotification.create({
+        title: 'New booking received',
+        body: `${booking.package_name ?? 'Photography session'} · ${booking.booking_date ?? ''} ${booking.booking_time ?? ''}`.trim(),
+        type: 'info',
+        is_read: false,
+        link: `/admin/dashboard/bookings`,
+      });
+      emitToAdmins('admin:notifications:changed', { type: 'created' });
+    } catch { /* non-blocking */ }
 
     res.status(201).json({ ...booking.toJSON(), payment_id: String(payment._id) });
   })

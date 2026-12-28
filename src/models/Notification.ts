@@ -7,6 +7,7 @@ const notificationSchema = new Schema(
     body: { type: String, default: '' },
     type: { type: String, enum: ['info', 'success', 'warning'], default: 'info' },
     is_read: { type: Boolean, default: false },
+    read: { type: Boolean, default: false },
     link: { type: String, default: null },
     metadata: { type: Schema.Types.Mixed, default: null },
   },

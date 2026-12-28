@@ -18,6 +18,7 @@ import { GalleryImage } from '../models/GalleryImage';
 import { SpecialRequest } from '../models/SpecialRequest';
 import { SpecialRequestMessage } from '../models/SpecialRequestMessage';
 import { AdminNotification } from '../models/AdminNotification';
+import { emitToRequest, emitToCustomer, emitToAdmins } from '../socket';
 import { uploadImageBuffer, deleteCloudinaryImage, extractCloudinaryPublicId } from '../utils/cloudinary';
 import { refundStripePayment } from '../utils/paymentService';
 
@@ -427,7 +428,8 @@ function buildRequestNotification(item: any, status: SpecialRequestStatus): Requ
 async function notifyCustomer(item: any, status: SpecialRequestStatus) {
   const payload = buildRequestNotification(item, status);
   if (!payload) return null;
-  await Notification.create({ customer_id: item.customer_id, ...payload, read: false });
+  await Notification.create({ customer_id: item.customer_id, ...payload, is_read: false, read: false });
+  emitToCustomer(String(item.customer_id), 'customer:notification', { requestId: String(item._id) });
   return payload;
 }
 
@@ -551,10 +553,14 @@ router.get('/special-requests/:id/messages', asyncHandler(async (req, res) => {
   if (!item) return res.status(404).json({ message: 'Special request not found' });
 
   // Mark customer messages as delivered when admin fetches
-  await SpecialRequestMessage.updateMany(
+  const deliveredRes = await SpecialRequestMessage.updateMany(
     { special_request_id: item._id, sender_role: 'customer', status: 'sent' },
     { $set: { status: 'delivered', delivered_at: new Date() } }
   );
+  if ((deliveredRes.modifiedCount ?? 0) > 0) {
+    emitToRequest(String(item._id), 'special-request:message:read', { requestId: String(item._id), deliveredOnly: true });
+    emitToCustomer(String(item.customer_id), 'special-request:message:read', { requestId: String(item._id), deliveredOnly: true });
+  }
 
   const messages = await SpecialRequestMessage.find({ special_request_id: item._id }).sort({ created_at: 1 });
   res.json(messages);
@@ -585,8 +591,16 @@ router.post('/special-requests/:id/messages', asyncHandler(async (req, res) => {
     body: `${item.shoot_type}: ${message.slice(0, 120)}${message.length > 120 ? '…' : ''}`,
     type: 'info',
     is_read: false,
+    read: false,
     link: '/dashboard/special-requests?request=' + String(item._id),
   });
+  emitToCustomer(customerId, 'customer:notifications:changed', { type: 'created' });
+  emitToCustomer(customerId, 'customer:notification', { customerId, requestId: String(item._id) });
+
+  const payload = { requestId: String(item._id), message: doc.toJSON() };
+  emitToRequest(String(item._id), 'special-request:message:new', payload);
+  emitToCustomer(customerId, 'special-request:message:new', payload);
+  emitToAdmins('special-request:message:new', payload);
 
   res.status(201).json(doc.toJSON());
 }));
@@ -600,6 +614,10 @@ router.post('/special-requests/:id/messages/read', asyncHandler(async (req, res)
     { special_request_id: item._id, sender_role: 'customer', status: { $ne: 'read' } },
     { $set: { status: 'read', read_at: now, delivered_at: now } }
   );
+
+  const readPayload = { requestId: String(item._id), readBy: 'admin', readAt: now.toISOString() };
+  emitToRequest(String(item._id), 'special-request:message:read', readPayload);
+  emitToCustomer(String(item.customer_id), 'special-request:message:read', readPayload);
 
   res.json({ ok: true, updated: result.modifiedCount ?? 0 });
 }));
@@ -621,24 +639,60 @@ router.get('/messages/unread-summary', asyncHandler(async (_req, res) => {
 }));
 
 // Admin inbox notifications (general alerts for admin; excludes special-request chat duplicates)
-router.get('/message-notifications', asyncHandler(async (_req, res) => {
-  const items = await AdminNotification.find({
-    $and: [
-      { $or: [{ 'metadata.special_request_id': { $exists: false } }, { 'metadata.special_request_id': null }] },
-      { title: { $ne: 'New message on a special request' } },
-    ],
-  }).sort({ created_at: -1 }).limit(200);
+const generalNotificationFilter = {
+  $and: [
+    { $or: [{ 'metadata.special_request_id': { $exists: false } }, { 'metadata.special_request_id': null }] },
+    { title: { $ne: 'New message on a special request' } },
+  ],
+};
+
+router.get('/message-notifications', asyncHandler(async (req, res) => {
+  const filterRaw = String(req.query.filter ?? 'all').toLowerCase();
+  const statusFilter = filterRaw === 'unread' ? { is_read: false } : filterRaw === 'read' ? { is_read: true } : {};
+  const query = Object.keys(statusFilter).length ? { $and: [generalNotificationFilter, statusFilter] } : generalNotificationFilter;
+
+  const page = Math.max(1, Number.parseInt(String(req.query.page ?? '1'), 10) || 1);
+  const limit = Math.max(1, Math.min(50, Number.parseInt(String(req.query.limit ?? '4'), 10) || 4));
+
+  if (req.query.paginated === '1') {
+    const [items, total, unreadCount] = await Promise.all([
+      AdminNotification.find(query).sort({ created_at: -1 }).skip((page - 1) * limit).limit(limit),
+      AdminNotification.countDocuments(query),
+      AdminNotification.countDocuments({ $and: [generalNotificationFilter, { is_read: false }] }),
+    ]);
+    return res.json({ items, total, page, totalPages: Math.max(1, Math.ceil(total / limit)), unreadCount, limit });
+  }
+
+  const items = await AdminNotification.find(generalNotificationFilter).sort({ created_at: -1 }).limit(200);
+  const unreadCount = items.filter((n) => !n.is_read).length;
   res.json(items);
+}));
+
+router.get('/message-notifications/unread-count', asyncHandler(async (_req, res) => {
+  const unreadCount = await AdminNotification.countDocuments({ $and: [generalNotificationFilter, { is_read: false }] });
+  res.json({ unreadCount });
 }));
 
 router.post('/message-notifications/read-all', asyncHandler(async (_req, res) => {
   await AdminNotification.updateMany({ is_read: false }, { $set: { is_read: true } });
+  emitToAdmins('admin:notifications:changed', { type: 'read-all' });
   res.json({ ok: true });
 }));
 
 router.patch('/message-notifications/:id/read', asyncHandler(async (req, res) => {
-  const item = await AdminNotification.findByIdAndUpdate(req.params.id, { $set: { is_read: true } }, { new: true });
+  const isRead = typeof req.body?.is_read === 'boolean' ? req.body.is_read : true;
+  const item = await AdminNotification.findByIdAndUpdate(req.params.id, { $set: { is_read: isRead } }, { new: true });
   if (!item) return res.status(404).json({ message: 'Notification not found' });
+  emitToAdmins('admin:notifications:changed', { type: 'read', id: String(item._id), is_read: isRead });
+  res.json(item);
+}));
+
+router.patch('/message-notifications/:id', asyncHandler(async (req, res) => {
+  const patch: Record<string, unknown> = {};
+  if (typeof req.body?.is_read === 'boolean') patch.is_read = req.body.is_read;
+  const item = await AdminNotification.findByIdAndUpdate(req.params.id, { $set: patch }, { new: true });
+  if (!item) return res.status(404).json({ message: 'Notification not found' });
+  emitToAdmins('admin:notifications:changed', { type: 'read', id: String(item._id), is_read: item.is_read });
   res.json(item);
 }));
 
