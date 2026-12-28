@@ -29,8 +29,14 @@ async function getOrCreateStripeCustomer(stripe: Stripe, customer: any): Promise
       try {
         const existing = await stripe.customers.retrieve(String(customer.stripe_customer_id));
         if (!existing.deleted && existing.address?.country !== billingCountry) {
+          // Keep any real address fields already on the Customer; drop nulls for Stripe's API.
+          const realAddress = existing.address
+            ? Object.fromEntries(
+                Object.entries(existing.address).filter(([, v]) => typeof v === 'string' && v.length > 0)
+              )
+            : {};
           await stripe.customers.update(existing.id, {
-            address: { ...(existing.address || {}), country: billingCountry },
+            address: { ...realAddress, country: billingCountry },
           });
         }
       } catch (err) {

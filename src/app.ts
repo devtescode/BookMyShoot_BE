@@ -17,8 +17,8 @@ export const app = express();
 
 // Origins allowed to call the API from a browser (comma-separated CLIENT_URL + defaults).
 const allowedOrigins = Array.from(new Set([
-  'http://localhost:5173',
-  'http://127.0.0.1:5173',
+  // 'http://localhost:5173',
+  // 'http://127.0.0.1:5173',
   'https://book-my-shoot-theta.vercel.app',
   ...(process.env.CLIENT_URL || '').split(',').map((s) => s.trim()).filter(Boolean),
 ]));

@@ -48,7 +48,7 @@ export function getStripeWebhookSecret(): string {
 
 /** First configured frontend origin, used to build checkout return URLs. */
 export function getFrontendUrl(): string {
-  const raw = readEnv('CLIENT_URL') || 'http://localhost:5173';
+  const raw = readEnv('CLIENT_URL') || 'https://book-my-shoot-theta.vercel.app';
   return raw.split(',')[0].trim().replace(/\/+$/, '');
 }
 
