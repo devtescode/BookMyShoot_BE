@@ -10,6 +10,14 @@ const customerSchema = new Schema(
     avatar_url: { type: String, default: null },
     avatar_public_id: { type: String, default: null },
     stripe_customer_id: { type: String, default: null },
+    // Optional, customer-chosen ISO 3166-1 alpha-2 billing country (never auto-assigned).
+    billing_country: {
+      type: String,
+      default: null,
+      uppercase: true,
+      trim: true,
+      match: /^[A-Z]{2}$/,
+    },
     account_status: { type: String, enum: ['active', 'suspended'], default: 'active' },
   },
   {

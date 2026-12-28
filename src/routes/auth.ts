@@ -135,6 +135,16 @@ router.patch(
       const phone = sanitizeText(body.phone);
       patch.phone = phone;
     }
+    if (body.billing_country !== undefined) {
+      const rawCountry = body.billing_country === null ? '' : String(body.billing_country).trim();
+      if (rawCountry === '') {
+        patch.billing_country = null;
+      } else if (/^[A-Za-z]{2}$/.test(rawCountry)) {
+        patch.billing_country = rawCountry.toUpperCase();
+      } else {
+        return res.status(400).json({ message: 'billing_country must be a two-letter ISO country code (for example, GB)' });
+      }
+    }
 
     // Explicit avatar removal (JSON or form field).
     const removeAvatar = body.remove_avatar === true || body.remove_avatar === 'true';

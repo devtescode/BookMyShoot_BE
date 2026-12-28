@@ -52,4 +52,6 @@ export function getFrontendUrl(): string {
   return raw.split(',')[0].trim().replace(/\/+$/, '');
 }
 
+/** GBP is the only payment currency; en-GB localises Checkout for UK customers. */
 export const STRIPE_CURRENCY = 'gbp';
+export const CHECKOUT_LOCALE = 'en-GB';

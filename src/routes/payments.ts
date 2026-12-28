@@ -6,7 +6,7 @@ import { Payment } from '../models/Payment';
 import { Customer } from '../models/Customer';
 import { asyncHandler } from '../utils/asyncHandler';
 import { requireAuth } from '../middleware/auth';
-import { getFrontendUrl, getStripe, STRIPE_CURRENCY } from '../config/stripe';
+import { CHECKOUT_LOCALE, getFrontendUrl, getStripe, STRIPE_CURRENCY } from '../config/stripe';
 import { fulfillPaidPayment, markPaymentFailed, UNPAYABLE_BOOKING_STATUSES } from '../utils/paymentService';
 
 const router = Router();
@@ -17,12 +17,34 @@ const router = Router();
  * create duplicate Stripe Customers.
  */
 async function getOrCreateStripeCustomer(stripe: Stripe, customer: any): Promise<string | null> {
-  if (customer?.stripe_customer_id) return String(customer.stripe_customer_id);
+  // Only an explicitly customer-selected billing country is ever sent to Stripe.
+  // We never fabricate a UK street/city/postcode or assign GB to international customers.
+  const billingCountry =
+    typeof customer?.billing_country === 'string' && /^[A-Z]{2}$/.test(customer.billing_country)
+      ? customer.billing_country
+      : null;
+
+  if (customer?.stripe_customer_id) {
+    if (billingCountry) {
+      try {
+        const existing = await stripe.customers.retrieve(String(customer.stripe_customer_id));
+        if (!existing.deleted && existing.address?.country !== billingCountry) {
+          await stripe.customers.update(existing.id, {
+            address: { ...(existing.address || {}), country: billingCountry },
+          });
+        }
+      } catch (err) {
+        console.warn('Could not sync customer billing country to Stripe:', err);
+      }
+    }
+    return String(customer.stripe_customer_id);
+  }
   try {
     const sc = await stripe.customers.create(
       {
         email: customer?.email || undefined,
         name: [customer?.first_name, customer?.last_name].filter(Boolean).join(' ').trim() || undefined,
+        ...(billingCountry ? { address: { country: billingCountry } } : {}),
         metadata: { customer_id: String(customer?._id) },
       },
       { idempotencyKey: `bms-customer-${String(customer?._id)}` }
@@ -194,9 +216,15 @@ async function createCheckout(req: any, res: any) {
 
   const stripeCustomerId = await getOrCreateStripeCustomer(stripe, customer);
 
-  // Existing card checkout params — preserved unchanged.
+  // Existing card checkout params preserved; billing info configuration added below.
   const cardParams: any = {
     mode: 'payment',
+    // Always show the billing country selector: UK customers get United Kingdom (via
+    // their chosen billing country or Stripe's location), international customers can
+    // select their actual country. No hardcoded/false UK address is ever assigned.
+    billing_address_collection: 'required',
+    // UK English presentation (£ / UK address conventions), without forcing GB.
+    locale: CHECKOUT_LOCALE,
     line_items: [
       {
         quantity: 1,
@@ -239,6 +267,8 @@ async function createCheckout(req: any, res: any) {
       ...cardParams,
       customer: stripeCustomerId,
       customer_email: undefined,
+      // Save the real billing address the customer enters so future checkouts prefill it.
+      customer_update: { address: 'auto' },
       allowed_payment_method_types: ['card', 'customer_balance'],
       payment_method_options: {
         customer_balance: {
