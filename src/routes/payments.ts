@@ -296,7 +296,10 @@ async function createCheckout(req: any, res: any) {
 
   if (!session) {
     try {
-      session = await stripe.checkout.sessions.create(cardParams, {
+      const fallbackParams: any = stripeCustomerId
+        ? { ...cardParams, customer: stripeCustomerId, customer_email: undefined, customer_update: { address: 'auto' } }
+        : cardParams;
+      session = await stripe.checkout.sessions.create(fallbackParams, {
         idempotencyKey: `checkout-${String(payment._id)}-v${attempt}-card`,
       });
     } catch (err: any) {
