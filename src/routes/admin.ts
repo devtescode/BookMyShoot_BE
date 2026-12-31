@@ -71,8 +71,18 @@ router.patch('/bookings/:id', asyncHandler(async (req, res) => {
 
 // Payments
 router.get('/payments', asyncHandler(async (_req, res) => {
-  const items = await Payment.find().sort({ created_at: -1 }).populate('bookings');
-  res.json(items);
+  const items = await Payment.find().sort({ created_at: -1 }).populate({
+    path: 'bookings',
+    populate: [{ path: 'customers' }, { path: 'packages' }],
+  }).populate({
+    path: 'special_requests',
+    populate: [{ path: 'customers' }],
+  });
+  res.json(items.map((p: any) => {
+    const obj = typeof p.toJSON === 'function' ? p.toJSON() : p;
+    obj.payment_type = obj.payment_type || (obj.special_request_id ? 'special_request' : 'package');
+    return obj;
+  }));
 }));
 
 router.post('/payments/:id/refund', asyncHandler(async (req, res) => {
@@ -100,7 +110,14 @@ router.post('/payments/:id/refund', asyncHandler(async (req, res) => {
   );
   if (!refunded) return res.status(409).json({ message: 'This payment has already been refunded' });
 
-  await Booking.findByIdAndUpdate(payment.booking_id, { payment_status: 'refunded', booking_status: 'refunded' });
+  if ((payment as any).special_request_id) {
+    await SpecialRequest.findByIdAndUpdate((payment as any).special_request_id, {
+      payment_status: 'refunded',
+      status: 'cancelled',
+    });
+  } else if (payment.booking_id) {
+    await Booking.findByIdAndUpdate(payment.booking_id, { payment_status: 'refunded', booking_status: 'refunded' });
+  }
   res.json(refunded);
 }));
 
@@ -371,125 +388,351 @@ router.get('/special-requests', asyncHandler(async (_req, res) => {
   res.json(items);
 }));
 
-type SpecialRequestStatus = 'pending' | 'quoted' | 'accepted' | 'declined' | 'closed' | 'completed';
+type SpecialRequestStatus =
+  | 'pending'
+  | 'under_review'
+  | 'quoted'
+  | 'awaiting_payment'
+  | 'accepted'
+  | 'paid'
+  | 'confirmed'
+  | 'in_progress'
+  | 'completed'
+  | 'declined'
+  | 'rejected'
+  | 'closed'
+  | 'cancelled';
 
-interface RequestNotification {
-  title: string;
-  body: string;
-  type: 'info' | 'success' | 'warning';
+const ALLOWED_STATUSES = new Set<SpecialRequestStatus>([
+  'pending','under_review','quoted','awaiting_payment','accepted','paid','confirmed','in_progress','completed','declined','rejected','closed','cancelled',
+]);
+
+const TRANSITIONS: Record<string, Set<string>> = {
+  pending: new Set(['under_review','declined','rejected','closed','cancelled']),
+  under_review: new Set(['quoted','awaiting_payment','declined','rejected','closed','cancelled']),
+  quoted: new Set(['under_review','awaiting_payment','declined','rejected','closed','cancelled']),
+  awaiting_payment: new Set(['under_review','quoted','declined','rejected','closed','cancelled']),
+  accepted: new Set(['confirmed','in_progress','completed','cancelled','closed']),
+  paid: new Set(['confirmed','in_progress','completed','cancelled','closed']),
+  confirmed: new Set(['in_progress','completed','cancelled','closed']),
+  in_progress: new Set(['completed','cancelled','closed']),
+  completed: new Set(['closed']),
+  declined: new Set(['under_review','closed']),
+  rejected: new Set(['under_review','closed']),
+  closed: new Set([]),
+  cancelled: new Set(['closed']),
+};
+
+function formatPounds(pence: number) {
+  return '£' + (Number(pence) / 100).toFixed(2);
 }
 
-function buildRequestNotification(item: any, status: SpecialRequestStatus): RequestNotification | null {
-  const shootType = String(item.shoot_type ?? 'special shoot');
-  const price = typeof item.quoted_price_pence === 'number'
-    ? `Â£${(item.quoted_price_pence / 100).toFixed(2)}`
+function normalizePricePence(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const text = String(raw).trim();
+  if (!/^\d+(\.\d{1,2})?$/.test(text)) return null;
+  const n = Number(text);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const pence = Math.round(n * 100);
+  return Number.isInteger(pence) && pence > 0 ? pence : null;
+}
+
+function parsePositivePence(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(String(raw).trim());
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function resolveAcceptancePrice(body: any, item: any): number | null {
+  const pounds = body?.price_gbp ?? body?.price ?? body?.quoted_price_gbp;
+  if (pounds !== undefined) return normalizePricePence(pounds);
+  const pence = body?.quoted_price_pence ?? body?.proposed_price_pence;
+  if (pence !== undefined) return parsePositivePence(pence);
+  return typeof item.quoted_price_pence === 'number' && item.quoted_price_pence > 0
+    ? item.quoted_price_pence
     : null;
-  const note = typeof item.admin_note === 'string' && item.admin_note.trim()
-    ? ` Studio note: ${item.admin_note.trim()}`
-    : '';
-
-  switch (status) {
-    case 'accepted':
-      return {
-        title: 'Your special shoot request was accepted',
-        body: `Great news â€” your "${shootType}" request has been accepted.${price ? ` Quoted price: ${price}.` : ''}${note} You can now continue with booking.`,
-        type: 'success',
-      };
-    case 'quoted':
-      return {
-        title: 'A quote is ready for your special shoot',
-        body: `Your "${shootType}" request has a custom quote.${price ? ` Quoted price: ${price}.` : ''}${note}`,
-        type: 'info',
-      };
-    case 'declined':
-      return {
-        title: 'Update on your special shoot request',
-        body: `Your "${shootType}" request was declined.${note}`,
-        type: 'warning',
-      };
-    case 'closed':
-      return {
-        title: 'Update on your special shoot request',
-        body: `Your "${shootType}" request was closed.${note}`,
-        type: 'info',
-      };
-    case 'completed':
-      return {
-        title: 'Your special shoot request is completed',
-        body: `Your "${shootType}" request has been marked as completed.${note}`,
-        type: 'success',
-      };
-    default:
-      return null;
-  }
 }
 
-async function notifyCustomer(item: any, status: SpecialRequestStatus) {
-  const payload = buildRequestNotification(item, status);
+async function notifySpecialRequestCustomer(item: any, kind: 'quoted' | 'awaiting_payment' | 'declined' | 'completed' | 'under_review') {
+  const shootType = String(item.shoot_type ?? 'special shoot');
+  const price = typeof item.quoted_price_pence === 'number' ? formatPounds(item.quoted_price_pence) : null;
+  const note = typeof item.admin_note === 'string' && item.admin_note.trim() ? ` Studio note: ${item.admin_note.trim()}` : '';
+  const reason = typeof item.rejection_reason === 'string' && item.rejection_reason.trim() ? ` Reason: ${item.rejection_reason.trim()}` : '';
+
+  let payload: { title: string; body: string; type: 'info' | 'success' | 'warning' } | null = null;
+  if (kind === 'awaiting_payment') {
+    payload = {
+      title: 'Your special request was accepted',
+      body: `Good news — your "${shootType}" request has been reviewed and accepted.${price ? ` Proposed price: ${price}.` : ''}${note} Please review the details and complete payment from your Special Requests page.`,
+      type: 'success',
+    };
+  } else if (kind === 'quoted') {
+    payload = {
+      title: 'A quote is ready for your special request',
+      body: `Your "${shootType}" request has a custom quote.${price ? ` Proposed price: ${price}.` : ''}${note}`,
+      type: 'info',
+    };
+  } else if (kind === 'declined') {
+    payload = {
+      title: 'Update on your special request',
+      body: `Your "${shootType}" request was declined.${reason || note}`,
+      type: 'warning',
+    };
+  } else if (kind === 'completed') {
+    payload = {
+      title: 'Your special request is completed',
+      body: `Your "${shootType}" special request has been marked as completed.${note}`,
+      type: 'success',
+    };
+  } else if (kind === 'under_review') {
+    payload = {
+      title: 'Your special request is under review',
+      body: `An admin is reviewing your "${shootType}" request.${note}`,
+      type: 'info',
+    };
+  }
+
   if (!payload) return null;
-  await Notification.create({ customer_id: item.customer_id, ...payload, is_read: false, read: false });
-  emitToCustomer(String(item.customer_id), 'customer:notification', { requestId: String(item._id) });
+  await Notification.create({ customer_id: item.customer_id, ...payload, is_read: false, read: false } as any);
+  emitToCustomer(String(item.customer_id), 'customer:notifications:changed', { type: 'created', requestId: String(item._id) });
   return payload;
 }
 
 router.patch('/special-requests/:id', asyncHandler(async (req, res) => {
-  const allowed = ['status', 'quoted_price_pence', 'admin_note'] as const;
-  const patch: Record<string, unknown> = {};
-  for (const k of allowed) if (req.body?.[k] !== undefined) patch[k] = req.body[k];
-
-  if (patch.status === 'accepted') patch.accepted_at = new Date();
-  if (patch.status === 'completed') patch.completed_at = new Date();
-
-  const item = await SpecialRequest.findByIdAndUpdate(req.params.id, patch, { new: true }).populate('customers');
+  const item = await SpecialRequest.findById(req.params.id).populate('customers');
   if (!item) return res.status(404).json({ message: 'Special request not found' });
 
-  const changedStatus = patch.status as SpecialRequestStatus | undefined;
-  const notifyAs = changedStatus
-    ?? (patch.quoted_price_pence !== undefined ? (item.status as SpecialRequestStatus) : null);
-  if (notifyAs) await notifyCustomer(item, notifyAs);
+  const currentStatus = String((item as any).status) as SpecialRequestStatus;
+  const requestedStatusRaw = req.body?.status;
+  const requestedStatus = requestedStatusRaw === undefined ? undefined : String(requestedStatusRaw) as SpecialRequestStatus;
+  if (requestedStatus !== undefined && !ALLOWED_STATUSES.has(requestedStatus)) {
+    return res.status(400).json({ message: 'Invalid special request status' });
+  }
 
-  res.json(item);
+  // Never allow manual paid marking through admin edit endpoint.
+  if (requestedStatus === 'paid') {
+    return res.status(400).json({ message: 'Special requests can only be marked as paid by verified Stripe payment confirmation.' });
+  }
+  // If already paid, block dangerous regressions.
+  if (String((item as any).payment_status) === 'paid' && requestedStatus && ['pending','under_review','quoted','awaiting_payment','declined','rejected','cancelled'].includes(requestedStatus)) {
+    return res.status(400).json({ message: 'A paid special request cannot be moved back to an unpaid status.' });
+  }
+
+  const note = req.body?.admin_note !== undefined ? String(req.body.admin_note || '').trim() : undefined;
+  const rejectionReason = req.body?.rejection_reason !== undefined ? String(req.body.rejection_reason || '').trim() : undefined;
+  const pricePenceInput = req.body?.quoted_price_pence ?? req.body?.proposed_price_pence;
+  const pricePoundsInput = req.body?.price_gbp ?? req.body?.price ?? req.body?.quoted_price_gbp;
+  const parsedPrice =
+    pricePoundsInput !== undefined
+      ? normalizePricePence(pricePoundsInput)
+      : (pricePenceInput !== undefined ? parsePositivePence(pricePenceInput) : undefined);
+
+  const reviewConfirmed = req.body?.review_confirmed;
+  const wantsAccept = requestedStatus === 'awaiting_payment' || requestedStatus === 'accepted';
+
+  if (wantsAccept) {
+    // Mandatory admin review/confirmation before acceptance.
+    const effectivePrice = parsedPrice !== undefined
+      ? parsedPrice
+      : (typeof (item as any).quoted_price_pence === 'number' && (item as any).quoted_price_pence > 0 ? (item as any).quoted_price_pence : null);
+    const effectiveReviewConfirmed = reviewConfirmed === undefined ? Boolean((item as any).review_confirmed) : Boolean(reviewConfirmed);
+    if (!effectiveReviewConfirmed) {
+      return res.status(400).json({ message: 'Please confirm you have reviewed this special request before accepting it.' });
+    }
+    if (!Number.isInteger(effectivePrice) || Number(effectivePrice) <= 0) {
+      return res.status(400).json({ message: 'A valid positive proposed price is required before accepting a special request.' });
+    }
+    if (String((item as any).payment_status) === 'paid') {
+      return res.status(400).json({ message: 'This special request has already been paid.' });
+    }
+    // Enforce transition.
+    const next = 'awaiting_payment';
+    const allowed = TRANSITIONS[currentStatus] || new Set();
+    if (currentStatus !== next && !allowed.has(next)) {
+      return res.status(400).json({ message: `Cannot move special request from ${currentStatus} to ${next}.` });
+    }
+
+    (item as any).quoted_price_pence = effectivePrice;
+    (item as any).currency = 'GBP';
+    if (note !== undefined) (item as any).admin_note = note || null;
+    (item as any).review_confirmed = true;
+    (item as any).reviewed_at = (item as any).reviewed_at || new Date();
+    (item as any).reviewed_by = req.user?.id || (item as any).reviewed_by || null;
+    (item as any).accepted_at = new Date();
+    (item as any).status = 'awaiting_payment';
+    (item as any).payment_status = (item as any).payment_status === 'failed' ? 'failed' : 'unpaid';
+    await item.save();
+
+    // Upsert pending payment row for the approved amount (no Stripe charge here).
+    const existingPayment = await Payment.findOne({ special_request_id: item._id });
+    if (!existingPayment) {
+      await Payment.create({
+        payment_type: 'special_request',
+        special_request_id: item._id,
+        customer_id: item.customer_id,
+        amount_pence: effectivePrice,
+        currency: 'GBP',
+        method: 'card',
+        payment_status: 'pending',
+        provider: 'stripe',
+      } as any);
+    } else if (existingPayment.payment_status !== 'successful' && existingPayment.payment_status !== 'refunded') {
+      await Payment.updateOne(
+        { _id: existingPayment._id },
+        { $set: { amount_pence: effectivePrice, currency: 'GBP', payment_type: 'special_request', special_request_id: item._id } }
+      );
+    }
+
+    const notification = await notifySpecialRequestCustomer(item, 'awaiting_payment');
+    return res.json({ ...item.toJSON(), notification });
+  }
+
+  // Non-accept updates.
+  if (requestedStatus !== undefined) {
+    const allowed = TRANSITIONS[currentStatus] || new Set();
+    if (requestedStatus !== currentStatus && !allowed.has(requestedStatus)) {
+      return res.status(400).json({ message: `Cannot move special request from ${currentStatus} to ${requestedStatus}.` });
+    }
+    (item as any).status = requestedStatus;
+    if (requestedStatus === 'completed') (item as any).completed_at = new Date();
+    if (requestedStatus === 'under_review') {
+      (item as any).reviewed_at = (item as any).reviewed_at || new Date();
+      (item as any).reviewed_by = req.user?.id || (item as any).reviewed_by || null;
+    }
+    if (requestedStatus === 'declined' || requestedStatus === 'rejected') {
+      (item as any).rejection_reason = rejectionReason ?? note ?? (item as any).rejection_reason ?? null;
+      (item as any).payment_status = String((item as any).payment_status) === 'paid' ? 'paid' : 'unpaid';
+    }
+  }
+
+  if (note !== undefined) (item as any).admin_note = note || null;
+  if (rejectionReason !== undefined) (item as any).rejection_reason = rejectionReason || null;
+  if (parsedPrice !== undefined) {
+    if (parsedPrice === null) return res.status(400).json({ message: 'A valid positive proposed price is required.' });
+    if (String((item as any).payment_status) === 'paid') return res.status(400).json({ message: 'Cannot change price after payment.' });
+    (item as any).quoted_price_pence = parsedPrice;
+    (item as any).currency = 'GBP';
+  }
+  if (reviewConfirmed !== undefined) (item as any).review_confirmed = Boolean(reviewConfirmed);
+
+  await item.save();
+
+  let notification = null;
+  if (requestedStatus === 'declined' || requestedStatus === 'rejected') notification = await notifySpecialRequestCustomer(item, 'declined');
+  else if (requestedStatus === 'completed') notification = await notifySpecialRequestCustomer(item, 'completed');
+  else if (requestedStatus === 'quoted') notification = await notifySpecialRequestCustomer(item, 'quoted');
+  else if (requestedStatus === 'under_review') notification = await notifySpecialRequestCustomer(item, 'under_review');
+
+  res.json({ ...item.toJSON(), notification });
 }));
 
-// Explicit "accepted" action: updates status and guarantees a customer notification.
+// Explicit "accept" action: requires review confirmation + valid price. Moves to awaiting_payment.
+router.post('/special-requests/:id/accept', asyncHandler(async (req, res) => {
+  const item = await SpecialRequest.findById(req.params.id).populate('customers');
+  if (!item) return res.status(404).json({ message: 'Special request not found' });
+  const note = req.body?.admin_note !== undefined ? String(req.body.admin_note || '').trim() : undefined;
+  const reviewConfirmed = Boolean(req.body?.review_confirmed);
+  const effectivePrice = resolveAcceptancePrice(req.body || {}, item);
+  if (!reviewConfirmed) return res.status(400).json({ message: 'Please confirm you have reviewed this special request before accepting it.' });
+  if (!Number.isInteger(effectivePrice) || Number(effectivePrice) <= 0) return res.status(400).json({ message: 'A valid positive proposed price is required before accepting a special request.' });
+  if (String((item as any).payment_status) === 'paid') return res.status(400).json({ message: 'This special request has already been paid.' });
+  const currentStatus = String((item as any).status);
+  const allowed = TRANSITIONS[currentStatus] || new Set();
+  if (currentStatus !== 'awaiting_payment' && !allowed.has('awaiting_payment')) {
+    return res.status(400).json({ message: `Cannot move special request from ${currentStatus} to awaiting_payment.` });
+  }
+  (item as any).quoted_price_pence = effectivePrice;
+  (item as any).currency = 'GBP';
+  if (note !== undefined) (item as any).admin_note = note || null;
+  (item as any).review_confirmed = true;
+  (item as any).reviewed_at = (item as any).reviewed_at || new Date();
+  (item as any).reviewed_by = req.user?.id || (item as any).reviewed_by || null;
+  (item as any).accepted_at = new Date();
+  (item as any).status = 'awaiting_payment';
+  (item as any).payment_status = (item as any).payment_status === 'failed' ? 'failed' : 'unpaid';
+  await item.save();
+  const existingPayment = await Payment.findOne({ special_request_id: item._id });
+  if (!existingPayment) {
+    await Payment.create({ payment_type: 'special_request', special_request_id: item._id, customer_id: item.customer_id, amount_pence: effectivePrice, currency: 'GBP', method: 'card', payment_status: 'pending', provider: 'stripe' } as any);
+  } else if (existingPayment.payment_status !== 'successful' && existingPayment.payment_status !== 'refunded') {
+    await Payment.updateOne({ _id: existingPayment._id }, { $set: { amount_pence: effectivePrice, currency: 'GBP', payment_type: 'special_request', special_request_id: item._id } });
+  }
+  const notification = await notifySpecialRequestCustomer(item, 'awaiting_payment');
+  res.json({ ok: true, request: item.toJSON(), notification });
+}));
+
+// Legacy endpoint kept for compatibility but routed through safe acceptance rules.
 router.post('/special-requests/:id/notify-accepted', asyncHandler(async (req, res) => {
-  const item = await SpecialRequest.findByIdAndUpdate(
-    req.params.id,
-    { $set: { status: 'accepted', accepted_at: new Date() } },
-    { new: true }
-  ).populate('customers');
+  const body = req.body || {};
+  const item = await SpecialRequest.findById(req.params.id).populate('customers');
   if (!item) return res.status(404).json({ message: 'Special request not found' });
-
-  const notification = await notifyCustomer(item, 'accepted');
-  res.json({ ok: true, request: item, notification });
+  const reviewConfirmed = Boolean(body.review_confirmed);
+  const effectivePrice = resolveAcceptancePrice(body, item);
+  if (!reviewConfirmed) return res.status(400).json({ message: 'Review confirmation is required before accepting a special request.' });
+  if (!Number.isInteger(effectivePrice) || Number(effectivePrice) <= 0) return res.status(400).json({ message: 'A valid positive proposed price is required before accepting a special request.' });
+  if (String((item as any).payment_status) === 'paid') return res.status(400).json({ message: 'This special request has already been paid.' });
+  const currentStatus = String((item as any).status);
+  const allowed = TRANSITIONS[currentStatus] || new Set();
+  if (currentStatus !== 'awaiting_payment' && !allowed.has('awaiting_payment')) {
+    return res.status(400).json({ message: `Cannot move special request from ${currentStatus} to awaiting_payment.` });
+  }
+  (item as any).quoted_price_pence = effectivePrice;
+  (item as any).currency = 'GBP';
+  (item as any).review_confirmed = true;
+  (item as any).reviewed_at = (item as any).reviewed_at || new Date();
+  (item as any).reviewed_by = req.user?.id || (item as any).reviewed_by || null;
+  (item as any).accepted_at = new Date();
+  (item as any).status = 'awaiting_payment';
+  (item as any).payment_status = (item as any).payment_status === 'failed' ? 'failed' : 'unpaid';
+  if (typeof body.admin_note === 'string') (item as any).admin_note = body.admin_note.trim() || null;
+  await item.save();
+  const existingPayment = await Payment.findOne({ special_request_id: item._id });
+  if (!existingPayment) {
+    await Payment.create({ payment_type: 'special_request', special_request_id: item._id, customer_id: item.customer_id, amount_pence: effectivePrice, currency: 'GBP', method: 'card', payment_status: 'pending', provider: 'stripe' } as any);
+  } else if (existingPayment.payment_status !== 'successful' && existingPayment.payment_status !== 'refunded') {
+    await Payment.updateOne({ _id: existingPayment._id }, { $set: { amount_pence: effectivePrice, currency: 'GBP', payment_type: 'special_request', special_request_id: item._id } });
+  }
+  const notification = await notifySpecialRequestCustomer(item, 'awaiting_payment');
+  res.json({ ok: true, request: item.toJSON(), notification });
 }));
 
-// Explicit "declined" action: updates status and guarantees a customer notification.
+// Explicit "declined" action.
 router.post('/special-requests/:id/notify-declined', asyncHandler(async (req, res) => {
   const note = typeof req.body?.admin_note === 'string' ? req.body.admin_note.trim() : '';
-  const item = await SpecialRequest.findByIdAndUpdate(
-    req.params.id,
-    { $set: { status: 'declined', ...(note ? { admin_note: note } : {}) } },
-    { new: true }
-  ).populate('customers');
+  const reason = typeof req.body?.rejection_reason === 'string' ? req.body.rejection_reason.trim() : note;
+  const item = await SpecialRequest.findById(req.params.id).populate('customers');
   if (!item) return res.status(404).json({ message: 'Special request not found' });
-
-  const notification = await notifyCustomer(item, 'declined');
-  res.json({ ok: true, request: item, notification });
+  if (String((item as any).payment_status) === 'paid') return res.status(400).json({ message: 'A paid special request cannot be declined.' });
+  const currentStatus = String((item as any).status);
+  const allowed = TRANSITIONS[currentStatus] || new Set();
+  if (currentStatus !== 'declined' && !allowed.has('declined') && currentStatus !== 'rejected' && !allowed.has('rejected')) {
+    return res.status(400).json({ message: `Cannot decline a special request from status ${currentStatus}.` });
+  }
+  (item as any).status = 'declined';
+  (item as any).admin_note = note || (item as any).admin_note || null;
+  (item as any).rejection_reason = reason || null;
+  (item as any).payment_status = String((item as any).payment_status) === 'paid' ? 'paid' : 'unpaid';
+  await item.save();
+  const notification = await notifySpecialRequestCustomer(item, 'declined');
+  res.json({ ok: true, request: item.toJSON(), notification });
 }));
 
-// Explicit "completed" action: updates status and guarantees a customer notification.
+// Explicit "completed" action.
 router.post('/special-requests/:id/notify-completed', asyncHandler(async (req, res) => {
   const note = typeof req.body?.admin_note === 'string' ? req.body.admin_note.trim() : '';
-  const item = await SpecialRequest.findByIdAndUpdate(
-    req.params.id,
-    { $set: { status: 'completed', completed_at: new Date(), ...(note ? { admin_note: note } : {}) } },
-    { new: true }
-  ).populate('customers');
+  const item = await SpecialRequest.findById(req.params.id).populate('customers');
   if (!item) return res.status(404).json({ message: 'Special request not found' });
-
-  const notification = await notifyCustomer(item, 'completed');
-  res.json({ ok: true, request: item, notification });
+  const currentStatus = String((item as any).status);
+  const allowed = TRANSITIONS[currentStatus] || new Set();
+  if (currentStatus !== 'completed' && !allowed.has('completed')) {
+    return res.status(400).json({ message: `Cannot complete a special request from status ${currentStatus}.` });
+  }
+  (item as any).status = 'completed';
+  (item as any).completed_at = new Date();
+  if (note) (item as any).admin_note = note;
+  await item.save();
+  const notification = await notifySpecialRequestCustomer(item, 'completed');
+  res.json({ ok: true, request: item.toJSON(), notification });
 }));
 
 // Gallery

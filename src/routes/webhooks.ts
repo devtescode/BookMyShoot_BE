@@ -1,4 +1,4 @@
-import type { Request, Response } from 'express';
+﻿import type { Request, Response } from 'express';
 import type Stripe from 'stripe';
 import { getStripe, getStripeWebhookSecret } from '../config/stripe';
 import { WebhookEvent } from '../models/WebhookEvent';
@@ -58,6 +58,7 @@ export async function handleStripeWebhook(req: Request, res: Response) {
                 ? session.payment_intent
                 : (session.payment_intent?.id ?? null),
             bookingId: session.metadata?.booking_id || session.client_reference_id || null,
+            specialRequestId: session.metadata?.special_request_id || null,
             paymentId: session.metadata?.payment_id || null,
             amountPence: session.amount_total,
             currency: session.currency,
@@ -79,6 +80,7 @@ export async function handleStripeWebhook(req: Request, res: Response) {
         await markPaymentFailed({
           sessionId: session.id,
           bookingId: session.metadata?.booking_id || session.client_reference_id || null,
+          specialRequestId: session.metadata?.special_request_id || null,
           reason:
             event.type === 'checkout.session.expired'
               ? 'Checkout session expired'
@@ -94,6 +96,7 @@ export async function handleStripeWebhook(req: Request, res: Response) {
           const result = await fulfillPaidPayment({
             paymentIntentId: intent.id,
             bookingId: intent.metadata?.booking_id || null,
+            specialRequestId: intent.metadata?.special_request_id || null,
             paymentId: intent.metadata?.payment_id || null,
             amountPence: intent.amount_received,
             currency: intent.currency,
@@ -112,6 +115,7 @@ export async function handleStripeWebhook(req: Request, res: Response) {
         await markPaymentFailed({
           paymentIntentId: intent.id,
           bookingId: intent.metadata?.booking_id || null,
+          specialRequestId: intent.metadata?.special_request_id || null,
           reason: intent.last_payment_error?.message || 'Card payment failed',
         });
         break;
@@ -128,3 +132,4 @@ export async function handleStripeWebhook(req: Request, res: Response) {
     res.status(500).json({ message: 'Webhook handler failed' });
   }
 }
+

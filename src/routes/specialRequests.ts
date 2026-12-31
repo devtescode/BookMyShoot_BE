@@ -5,8 +5,8 @@ import { requireAuth } from '../middleware/auth';
 import { asyncHandler } from '../utils/asyncHandler';
 import { SpecialRequest } from '../models/SpecialRequest';
 import { SpecialRequestMessage } from '../models/SpecialRequestMessage';
-import { Notification } from '../models/Notification';
 import { AdminNotification } from '../models/AdminNotification';
+import { Customer } from '../models/Customer';
 import { emitToRequest, emitToCustomer, emitToAdmins } from '../socket';
 import { deleteCloudinaryImage, uploadImageBuffer } from '../utils/cloudinary';
 
@@ -21,6 +21,19 @@ const upload = multer({
   },
 });
 
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PHONE_RE = /^[+]?[\d\s().-]{7,20}$/;
+
+function isPastDate(dateStr: string) {
+  const d = new Date(`${dateStr}T00:00:00`);
+  if (Number.isNaN(d.getTime())) return true;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return d < today;
+}
+
 async function getOwnedRequest(requestId: string, customerId: string) {
   if (!mongoose.isValidObjectId(requestId)) return null;
   return SpecialRequest.findOne({ _id: requestId, customer_id: customerId });
@@ -31,13 +44,64 @@ router.post(
   requireAuth,
   upload.single('image'),
   asyncHandler(async (req, res) => {
-    const { shoot_type, preferred_date, preferred_time, location, description, budget_note } = req.body ?? {};
-    if (!shoot_type || !String(shoot_type).trim()) return res.status(400).json({ message: 'Shoot type is required' });
-    if (!description || !String(description).trim()) return res.status(400).json({ message: 'Please describe the shoot you want' });
+    const { shoot_type, preferred_date, preferred_time, location, description } = req.body ?? {};
+
+    const shootType = String(shoot_type || '').trim();
+    const preferredDate = String(preferred_date || '').trim();
+    const preferredTime = String(preferred_time || '').trim();
+    const loc = String(location || '').trim();
+    const desc = String(description || '').trim();
+
+    // Required field validation (budget is intentionally not accepted).
+    if (!shootType) return res.status(400).json({ message: 'Photoshoot type is required' });
+    if (!desc) return res.status(400).json({ message: 'Description is required' });
+    if (!loc) return res.status(400).json({ message: 'Location is required' });
+    if (!preferredDate) return res.status(400).json({ message: 'Preferred photoshoot date is required' });
+    if (!preferredTime) return res.status(400).json({ message: 'Preferred photoshoot time is required' });
+
+    if (!DATE_RE.test(preferredDate) || Number.isNaN(Date.parse(preferredDate))) {
+      return res.status(400).json({ message: 'Preferred date is invalid (expected YYYY-MM-DD)' });
+    }
+    if (isPastDate(preferredDate)) {
+      return res.status(400).json({ message: 'Preferred date cannot be in the past' });
+    }
+    if (!TIME_RE.test(preferredTime)) {
+      return res.status(400).json({ message: 'Preferred time is invalid (expected HH:MM)' });
+    }
+    if (shootType.length > 120) return res.status(400).json({ message: 'Photoshoot type is too long' });
+    if (loc.length > 200) return res.status(400).json({ message: 'Location is too long' });
+    if (desc.length > 4000) return res.status(400).json({ message: 'Description is too long' });
+
+    // Ensure customer profile has required contact details (form shows them as compulsory).
+    const customer = await Customer.findById(req.user!.id).lean();
+    if (!customer) return res.status(404).json({ message: 'Customer profile not found' });
+    const fullName = `${String((customer as any).first_name || '').trim()} ${String((customer as any).last_name || '').trim()}`.trim();
+    const email = String((customer as any).email || '').trim();
+    const phone = String((customer as any).phone || '').trim();
+    if (!fullName) return res.status(400).json({ message: 'Full name is required. Please update your profile.' });
+    if (!email || !EMAIL_RE.test(email)) return res.status(400).json({ message: 'A valid email address is required. Please update your profile.' });
+    if (!phone || !PHONE_RE.test(phone)) return res.status(400).json({ message: 'A valid phone number is required. Please update your profile.' });
+
+    // Simple duplicate-submission guard (same customer + same core fields within short window).
+    const recentDuplicate = await SpecialRequest.findOne({
+      customer_id: req.user!.id,
+      shoot_type: shootType,
+      preferred_date: preferredDate,
+      preferred_time: preferredTime,
+      location: loc,
+      description: desc,
+      created_at: { $gte: new Date(Date.now() - 2 * 60 * 1000) },
+    }).lean();
+    if (recentDuplicate) {
+      return res.status(409).json({ message: 'This special request was already submitted. Please wait for admin review.', request: recentDuplicate });
+    }
 
     let reference_image_url: string | null = null;
     let reference_image_public_id: string | null = null;
     if (req.file) {
+      if (!req.file.mimetype.startsWith('image/')) {
+        return res.status(400).json({ message: 'Only image uploads are allowed' });
+      }
       const uploaded = await uploadImageBuffer(req.file.buffer, { folder: 'bookmyshoot/special-requests', filename: req.file.originalname });
       reference_image_url = uploaded.url;
       reference_image_public_id = uploaded.publicId;
@@ -45,28 +109,32 @@ router.post(
 
     const item = await SpecialRequest.create({
       customer_id: req.user!.id,
-      shoot_type: String(shoot_type).trim(),
-      preferred_date: preferred_date ? String(preferred_date) : null,
-      preferred_time: preferred_time ? String(preferred_time) : null,
-      location: location ? String(location).trim() : '',
-      description: String(description).trim(),
+      shoot_type: shootType,
+      preferred_date: preferredDate,
+      preferred_time: preferredTime,
+      location: loc,
+      description: desc,
       reference_image_url,
       reference_image_public_id,
-      budget_note: budget_note ? String(budget_note).trim() : null,
       status: 'pending',
+      payment_status: 'unpaid',
+      currency: 'GBP',
     });
 
     // General admin alert for a new request (not a chat message)
     try {
       await AdminNotification.create({
         title: 'New special request submitted',
-        body: `Shoot type: ${item.shoot_type}`,
+        body: `${fullName} requested "${item.shoot_type}" for ${preferredDate} ${preferredTime}.`,
         type: 'info',
         is_read: false,
         link: `/admin/dashboard/special-requests?request=${String(item._id)}`,
-      });
+        metadata: { kind: 'special_request_submitted', special_request_id: String(item._id), customer_id: String(req.user!.id) },
+      } as any);
       emitToAdmins('admin:notifications:changed', { type: 'created' });
-    } catch { /* non-blocking */ }
+    } catch {
+      /* non-blocking */
+    }
 
     res.status(201).json(item.toJSON());
   })
@@ -103,7 +171,7 @@ router.get(
   })
 );
 
-const editableStatuses = new Set(['pending', 'quoted']);
+const editableStatuses = new Set(['pending', 'quoted', 'under_review']);
 
 router.patch(
   '/:id',
@@ -112,28 +180,43 @@ router.patch(
   asyncHandler(async (req, res) => {
     const item = await SpecialRequest.findOne({ _id: req.params.id, customer_id: req.user!.id });
     if (!item) return res.status(404).json({ message: 'Special request not found' });
+    if (String((item as any).payment_status) === 'paid') {
+      return res.status(400).json({ message: 'Paid special requests cannot be edited.' });
+    }
     if (!editableStatuses.has(item.status)) {
       return res.status(400).json({ message: 'This request can no longer be edited.' });
     }
 
-    const { shoot_type, preferred_date, preferred_time, location, description, budget_note } = req.body ?? {};
+    const { shoot_type, preferred_date, preferred_time, location, description } = req.body ?? {};
     const nextShootType = shoot_type !== undefined ? String(shoot_type).trim() : item.shoot_type;
     const nextDescription = description !== undefined ? String(description).trim() : item.description;
-    if (!nextShootType) return res.status(400).json({ message: 'Shoot type is required' });
-    if (!nextDescription) return res.status(400).json({ message: 'Please describe the shoot you want' });
+    const nextLocation = location !== undefined ? String(location).trim() : String((item as any).location || '');
+    const nextDate = preferred_date !== undefined ? String(preferred_date).trim() : String((item as any).preferred_date || '');
+    const nextTime = preferred_time !== undefined ? String(preferred_time).trim() : String((item as any).preferred_time || '');
+
+    if (!nextShootType) return res.status(400).json({ message: 'Photoshoot type is required' });
+    if (!nextDescription) return res.status(400).json({ message: 'Description is required' });
+    if (!nextLocation) return res.status(400).json({ message: 'Location is required' });
+    if (!nextDate) return res.status(400).json({ message: 'Preferred photoshoot date is required' });
+    if (!nextTime) return res.status(400).json({ message: 'Preferred photoshoot time is required' });
+    if (!DATE_RE.test(nextDate) || Number.isNaN(Date.parse(nextDate))) {
+      return res.status(400).json({ message: 'Preferred date is invalid (expected YYYY-MM-DD)' });
+    }
+    if (isPastDate(nextDate)) return res.status(400).json({ message: 'Preferred date cannot be in the past' });
+    if (!TIME_RE.test(nextTime)) return res.status(400).json({ message: 'Preferred time is invalid (expected HH:MM)' });
 
     item.shoot_type = nextShootType;
     item.description = nextDescription;
-    item.preferred_date = preferred_date !== undefined ? (preferred_date ? String(preferred_date) : null) : item.preferred_date;
-    item.preferred_time = preferred_time !== undefined ? (preferred_time ? String(preferred_time) : null) : item.preferred_time;
-    item.location = location !== undefined ? (location ? String(location).trim() : '') : item.location;
-    item.budget_note = budget_note !== undefined ? (budget_note ? String(budget_note).trim() : null) : item.budget_note;
+    (item as any).preferred_date = nextDate;
+    (item as any).preferred_time = nextTime;
+    (item as any).location = nextLocation;
+    // budget_note is intentionally not editable from customer flow.
 
     if (req.file) {
       const uploaded = await uploadImageBuffer(req.file.buffer, { folder: 'bookmyshoot/special-requests', filename: req.file.originalname });
-      if (item.reference_image_public_id) await deleteCloudinaryImage(item.reference_image_public_id);
-      item.reference_image_url = uploaded.url;
-      item.reference_image_public_id = uploaded.publicId;
+      if ((item as any).reference_image_public_id) await deleteCloudinaryImage((item as any).reference_image_public_id);
+      (item as any).reference_image_url = uploaded.url;
+      (item as any).reference_image_public_id = uploaded.publicId;
     }
 
     await item.save();
@@ -148,8 +231,11 @@ router.delete(
     const item = await SpecialRequest.findOne({ _id: req.params.id, customer_id: req.user!.id });
     if (!item) return res.status(404).json({ message: 'Special request not found' });
     if (item.status === 'closed') return res.status(400).json({ message: 'This request has already been withdrawn.' });
+    if (String((item as any).payment_status) === 'paid') {
+      return res.status(400).json({ message: 'Paid special requests cannot be withdrawn.' });
+    }
 
-    if (item.reference_image_public_id) await deleteCloudinaryImage(item.reference_image_public_id);
+    if ((item as any).reference_image_public_id) await deleteCloudinaryImage((item as any).reference_image_public_id);
     await SpecialRequest.deleteOne({ _id: item._id });
     res.json({ success: true });
   })
