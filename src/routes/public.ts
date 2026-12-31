@@ -24,7 +24,7 @@ router.get('/packages/:slug', asyncHandler(async (req, res) => {
 }));
 
 router.get('/gallery', asyncHandler(async (_req, res) => {
-  const items = await GalleryImage.find().sort({ sort_order: 1, created_at: -1 }).populate('categories');
+  const items = await GalleryImage.find().sort({ sort_order: 1, created_at: -1 });
   res.json(items);
 }));
 

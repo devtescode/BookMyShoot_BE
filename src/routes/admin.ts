@@ -222,7 +222,6 @@ router.patch('/packages/:id', asyncHandler(async (req, res) => {
   const allowed = ['name', 'slug', 'tagline', 'description', 'price_pence', 'duration_minutes', 'num_edited_photos', 'inclusions', 'cover_image_url', 'category_id', 'featured', 'available', 'sort_order'] as const;
   const patch: Record<string, unknown> = {};
   for (const k of allowed) if (req.body?.[k] !== undefined) patch[k] = req.body[k];
-  if (patch.category_id === '') patch.category_id = null;
   if (patch.category_label === '') patch.category_label = null;
   const item = await Package.findByIdAndUpdate(req.params.id, patch, { new: true }).populate('categories');
   if (!item) return res.status(404).json({ message: 'Package not found' });
@@ -497,7 +496,7 @@ router.post('/special-requests/:id/notify-completed', asyncHandler(async (req, r
 router.post('/gallery/upload', upload.single('image'), asyncHandler(async (req, res) => {
   if (!req.file) return res.status(400).json({ message: 'Image file is required (field name: image)' });
 
-  const { title, caption, category_id, category_label } = req.body ?? {};
+  const { title, caption } = req.body ?? {};
   const uploaded = await uploadImageBuffer(req.file.buffer, {
     folder: 'bookmyshoot/gallery',
     filename: req.file.originalname,
@@ -508,19 +507,18 @@ router.post('/gallery/upload', upload.single('image'), asyncHandler(async (req, 
     caption: caption || null,
     image_url: uploaded.url,
     image_public_id: uploaded.publicId,
-    category_id: category_id || null,
-    category_label: (typeof category_label === 'string' ? category_label.trim() : '') || null,
+    category_id: null,
+    category_label: null,
     featured: false,
   });
   res.status(201).json(item);
 }));
 
 router.patch('/gallery/:id', asyncHandler(async (req, res) => {
-  const allowed = ['title', 'caption', 'image_url', 'category_id', 'category_label', 'featured', 'sort_order'] as const;
+  const allowed = ['title', 'caption', 'image_url', 'featured', 'sort_order'] as const;
   const patch: Record<string, unknown> = {};
   for (const k of allowed) if (req.body?.[k] !== undefined) patch[k] = req.body[k];
-  if (patch.category_id === '') patch.category_id = null;
-  const item = await GalleryImage.findByIdAndUpdate(req.params.id, patch, { new: true }).populate('categories');
+  const item = await GalleryImage.findByIdAndUpdate(req.params.id, patch, { new: true });
   if (!item) return res.status(404).json({ message: 'Gallery image not found' });
   res.json(item);
 }));
